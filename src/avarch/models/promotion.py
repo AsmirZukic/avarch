@@ -67,7 +67,7 @@ class PromotionPolicy(BaseModel):
         PromotionMode.REPLACE_ATOMIC.value,
     )
 
-    keep_original_name_suffix: Literal[".av1"] = ".av1"
+    keep_original_name_suffix: str = ".av1"
     backup_name_suffix: Literal[".avarch-original"] = ".avarch-original"
 
     require_validation: Literal[True] = True

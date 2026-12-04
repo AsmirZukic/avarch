@@ -24,7 +24,7 @@ class QueueIdentityError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class PlanningIdentity:
     profile_hash: str
-    vapoursynth_identity_hash: str
+    preprocessing_identity_hash: str
     execution_identity_hash: str
 
 
@@ -35,7 +35,7 @@ def build_queue_key(
     profile_name: str,
     profile_hash: str,
     probe_hash: str | None,
-    vapoursynth_identity_hash: str,
+    preprocessing_identity_hash: str,
     execution_identity_hash: str,
 ) -> str:
     payload_json = canonical_json(
@@ -45,7 +45,7 @@ def build_queue_key(
             "profile_name": profile_name,
             "profile_hash": profile_hash,
             "probe_hash": probe_hash,
-            "vapoursynth_identity_hash": vapoursynth_identity_hash,
+            "preprocessing_identity_hash": preprocessing_identity_hash,
             "execution_identity_hash": execution_identity_hash,
             "queue_contract": QUEUE_CONTRACT,
         }
@@ -56,6 +56,13 @@ def build_queue_key(
 
 def planning_identity(resolved_profile: ResolvedProfile) -> PlanningIdentity:
     profile = resolved_profile.profile
+    if profile.backend == "audio":
+        execution_identity = build_execution_identity("audio")
+        return PlanningIdentity(
+            profile_hash=build_profile_hash(profile),
+            preprocessing_identity_hash="",
+            execution_identity_hash=execution_identity.identity_hash,
+        )
     resolved_template = resolve_vapoursynth_template(profile)
     resolved_filter = resolve_vapoursynth_filter(profile)
     mode = (
@@ -77,14 +84,14 @@ def planning_identity(resolved_profile: ResolvedProfile) -> PlanningIdentity:
         filter_entrypoint=resolved_filter.entrypoint if resolved_filter is not None else None,
         filter_api_version=resolved_filter.api_version if resolved_filter is not None else None,
     )
-    execution_identity = build_execution_identity()
+    execution_identity = build_execution_identity(profile.backend)
     return PlanningIdentity(
         profile_hash=build_profile_hash(
             profile,
             template_hash=template_hash,
             script_hash=script_hash,
         ),
-        vapoursynth_identity_hash=vapoursynth_identity_hash,
+        preprocessing_identity_hash=vapoursynth_identity_hash,
         execution_identity_hash=execution_identity.identity_hash,
     )
 

@@ -36,7 +36,7 @@ class PlanArtifactWriter(Protocol):
         self,
         *,
         plan: TranscodePlan,
-        vapoursynth_script: str,
+        vapoursynth_script: str | None,
         user_filter: ResolvedVapourSynthFilter | None,
         template: ResolvedVapourSynthTemplate | None,
     ) -> object: ...
@@ -72,8 +72,12 @@ def build_transcode_plan_from_store(
         input_path=input_path,
         resolved_profile=resolved_profile,
     )
-    resolved_template = resolve_vapoursynth_template(context.profile)
-    resolved_filter = resolve_vapoursynth_filter(context.profile)
+    if context.profile.backend == "audio":
+        resolved_template = None
+        resolved_filter = None
+    else:
+        resolved_template = resolve_vapoursynth_template(context.profile)
+        resolved_filter = resolve_vapoursynth_filter(context.profile)
     plan = build_plan(
         context,
         data_dir=data_dir,
@@ -98,12 +102,14 @@ def materialize_plan_artifacts(
     runtime_env: dict[str, str],
     check_vpy: bool,
 ) -> MaterializedPlanArtifacts:
-    vapoursynth_script = generate_script(
-        artifacts.plan,
-        template=artifacts.template,
-        user_filter=artifacts.user_filter,
-    )
-    validate_script(vapoursynth_script)
+    vapoursynth_script: str | None = None
+    if artifacts.plan.encoding_backend != "audio":
+        vapoursynth_script = generate_script(
+            artifacts.plan,
+            template=artifacts.template,
+            user_filter=artifacts.user_filter,
+        )
+        validate_script(vapoursynth_script)
     write_artifacts(
         plan=artifacts.plan,
         vapoursynth_script=vapoursynth_script,
@@ -111,7 +117,7 @@ def materialize_plan_artifacts(
         template=artifacts.template,
     )
     runtime_checked = False
-    if check_vpy:
+    if check_vpy and artifacts.plan.encoding_backend != "audio":
         check_runtime(
             artifacts.plan.vapoursynth.script_path,
             env=runtime_env,

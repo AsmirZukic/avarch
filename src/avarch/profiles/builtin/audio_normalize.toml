@@ -1,0 +1,42 @@
+schema_version = 1
+name = "audio_normalize"
+description = "Audio-only loudness normalization; video is copied without re-encoding."
+tags = ["audio", "normalize", "loudness", "no-video-encode"]
+
+known_limitations = [
+  "Re-encodes the selected audio stream; it is not bitstream-preserving.",
+  "Video is stream-copied, never downscaled or re-encoded.",
+  "Only one audio track is kept.",
+  "Promotion is limited to keep-original.",
+  "loudnorm supports at most 5.1 channel layouts; wider layouts are rejected by FFmpeg.",
+]
+
+backend = "audio"
+container = "mkv"
+
+[audio]
+codec = "libopus"
+bitrate = "160k"
+normalize = true
+languages = []
+
+[audio.loudness]
+i = -16.0
+tp = -1.5
+lra = 11.0
+mode = "two-pass"
+
+[subtitles]
+languages = []
+keep_forced = true
+
+[validation]
+duration_tolerance_seconds = 2.0
+minimum_output_bytes = 1024
+minimum_output_source_ratio = 0.01
+decode_sample = false
+decode_sample_seconds = 5.0
+
+[promotion]
+require_smaller = false
+delete_rejected_output = true

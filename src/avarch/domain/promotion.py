@@ -7,8 +7,13 @@ class PromotionPathConflictError(ValueError):
     pass
 
 
-def derive_keep_original_path(source_path: Path, *, container: str) -> Path:
-    final_path = source_path.with_name(f"{source_path.stem}.av1.{container}")
+def derive_keep_original_path(
+    source_path: Path,
+    *,
+    container: str,
+    suffix: str = ".av1",
+) -> Path:
+    final_path = source_path.with_name(f"{source_path.stem}{suffix}.{container}")
     if final_path == source_path:
         raise PromotionPathConflictError("Derived promotion path would overwrite the source path.")
     return final_path

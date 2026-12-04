@@ -111,7 +111,7 @@ def enqueue_inventory(
             profile_name=resolved_profile.name,
             profile_hash=identity.profile_hash,
             probe_hash=candidate.canonical_probe_hash,
-            vapoursynth_identity_hash=identity.vapoursynth_identity_hash,
+            preprocessing_identity_hash=identity.preprocessing_identity_hash,
             execution_identity_hash=identity.execution_identity_hash,
         )
         if store.queue_job_exists(queue_key=queue_key):

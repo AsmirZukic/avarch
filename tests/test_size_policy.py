@@ -30,7 +30,22 @@ def test_allows_zero_minimum_savings_when_configured() -> None:
     )
 
 
-def _policy(*, require_smaller: bool = True, minimum_savings_percent: float = 5.0) -> SizePolicy:
+def test_accepts_a_larger_output_when_no_savings_floor_is_configured() -> None:
+    assert (
+        evaluate_size_policy(
+            1000,
+            1200,
+            _policy(require_smaller=False, minimum_savings_percent=None),
+        )
+        == SizeDecision.ACCEPT
+    )
+
+
+def _policy(
+    *,
+    require_smaller: bool = True,
+    minimum_savings_percent: float | None = 5.0,
+) -> SizePolicy:
     return SizePolicy(
         require_smaller=require_smaller,
         minimum_savings_percent=minimum_savings_percent,

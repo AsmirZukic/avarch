@@ -117,7 +117,8 @@ class SqliteQueueRetryStore(SqliteQueueControlStore):
             verify_job_profile(self._config, job)
         except StaleJobProfileError as exc:
             raise QueueControlError(str(exc)) from exc
-        identity = planning_identity(require_profile(self._config, job.profile_name))
+        resolved_profile = require_profile(self._config, job.profile_name)
+        identity = planning_identity(resolved_profile)
 
         canonical_probe = get_canonical_probe_result(self._session, media_file)
         canonical_probe_matches = (
@@ -132,9 +133,12 @@ class SqliteQueueRetryStore(SqliteQueueControlStore):
                 pass
             else:
                 plan_artifact_valid = True
+                plan_preprocessing_identity = (
+                    "" if plan.encoding_backend == "audio" else plan.vapoursynth.identity_hash
+                )
                 plan_identity_matches = (
                     plan.profile_hash == identity.profile_hash
-                    and plan.vapoursynth.identity_hash == identity.vapoursynth_identity_hash
+                    and plan_preprocessing_identity == identity.preprocessing_identity_hash
                     and plan.execution_identity.identity_hash == identity.execution_identity_hash
                 )
         validation = latest_validation(self._session, job)
@@ -145,6 +149,7 @@ class SqliteQueueRetryStore(SqliteQueueControlStore):
             output_exists=output_exists(job),
             validation_passed=validation is not None and validation.passed,
             promotion_completed=has_completed_promotion(self._session, job),
+            requires_scene_detect=resolved_profile.profile.backend != "audio",
         )
 
     def request_job_retry(

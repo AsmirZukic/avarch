@@ -59,6 +59,7 @@ class RetryFacts:
     output_exists: bool
     validation_passed: bool
     promotion_completed: bool
+    requires_scene_detect: bool = True
 
 
 def resource_for_stage(
@@ -69,6 +70,8 @@ def resource_for_stage(
     if stage in {JobStage.PROBE, JobStage.PLAN, JobStage.VALIDATE}:
         return ResourceClass.CHEAP
     if stage in {JobStage.SCENE_DETECT, JobStage.ENCODE}:
+        if backend == "audio":
+            return ResourceClass.CHEAP
         return ResourceClass.HEAVY_NVENC if backend == "ffmpeg_nvenc" else ResourceClass.HEAVY_AV1AN
     if stage in {JobStage.PROMOTE, JobStage.CLEANUP}:
         return ResourceClass.FILE_OP
@@ -165,4 +168,4 @@ def select_retry_stage(facts: RetryFacts) -> JobStage | None:
                 return None
             return JobStage.PROMOTE
         return JobStage.VALIDATE
-    return JobStage.SCENE_DETECT
+    return JobStage.SCENE_DETECT if facts.requires_scene_detect else JobStage.ENCODE

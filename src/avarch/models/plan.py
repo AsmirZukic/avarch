@@ -6,6 +6,7 @@ from typing import Any, Literal, cast
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
     model_serializer,
@@ -13,6 +14,7 @@ from pydantic import (
 )
 
 from avarch.contracts import (
+    AUDIO_RENDER_SCHEMA_VERSION,
     AV1AN_COMMAND_SCHEMA_VERSION,
     AV1AN_STAGE_MARKER_SCHEMA_VERSION,
     ENCODE_RESULT_RECEIPT_SCHEMA_VERSION,
@@ -28,6 +30,7 @@ from avarch.models.validation import ValidationPolicy
 AV1AN_COMMAND_CONTRACT_VERSION = 2
 NVENC_COMMAND_CONTRACT_VERSION = 2
 FFMPEG_MUX_CONTRACT_VERSION = 1
+AUDIO_RENDER_CONTRACT_VERSION = 1
 
 
 def _serialized_without_none(payload: object) -> object:
@@ -61,9 +64,10 @@ type EncodeExecutionStatus = Literal[
 class PlanArtifactPaths(BaseModel):
     artifact_dir: Path
     plan_json: Path
-    vapoursynth_script: Path
+    vapoursynth_script: Path | None = None
     av1an_command_json: Path = cast(Path, None)
     nvenc_command_json: Path = cast(Path, None)
+    audio_command_json: Path = cast(Path, None)
     validation_policy_json: Path
 
     @model_serializer
@@ -71,15 +75,20 @@ class PlanArtifactPaths(BaseModel):
         payload: dict[str, object] = {
             "artifact_dir": self.artifact_dir,
             "plan_json": self.plan_json,
-            "vapoursynth_script": self.vapoursynth_script,
             "validation_policy_json": self.validation_policy_json,
         }
+        script_path = cast(Path | None, self.__dict__.get("vapoursynth_script"))
+        if script_path is not None:
+            payload["vapoursynth_script"] = script_path
         av1an_path = cast(Path | None, self.__dict__.get("av1an_command_json"))
         nvenc_path = cast(Path | None, self.__dict__.get("nvenc_command_json"))
+        audio_path = cast(Path | None, self.__dict__.get("audio_command_json"))
         if av1an_path is not None:
             payload["av1an_command_json"] = av1an_path
         if nvenc_path is not None:
             payload["nvenc_command_json"] = nvenc_path
+        if audio_path is not None:
+            payload["audio_command_json"] = audio_path
         return payload
 
 
@@ -113,8 +122,8 @@ class AudioPlan(BaseModel):
     source_commentary: bool
 
     target_codec: str
-    target_bitrate: str
-    target_channels: int
+    target_bitrate: str | None = None
+    target_channels: int | None = None
 
 
 class SubtitleStreamPlan(BaseModel):
@@ -130,15 +139,72 @@ class SubtitlePlan(BaseModel):
     action: Literal["copy"] = "copy"
 
 
+class AudioLoudnessTargets(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    i: float = Field(default=-16.0, ge=-70.0, le=-5.0)
+    tp: float = Field(default=-1.5, ge=-9.0, le=0.0)
+    lra: float = Field(default=11.0, ge=1.0, le=50.0)
+
+
+class AudioRenderSpec(BaseModel):
+    schema_version: Literal[1] = AUDIO_RENDER_SCHEMA_VERSION
+    command_contract_version: int = AUDIO_RENDER_CONTRACT_VERSION
+
+    executable: str = "ffmpeg"
+
+    input_path: Path
+    output_path: Path
+    working_directory: Path
+
+    video_stream_index: int | None = Field(default=None, ge=0)
+    audio_stream_index: int = Field(ge=0)
+    subtitle_stream_indexes: list[int]
+
+    audio_action: Literal["normalize", "transcode", "copy"]
+    normalize_mode: Literal["two-pass", "single-pass"] = "two-pass"
+    audio_codec: str | None = None
+    audio_bitrate: str | None = None
+    audio_channels: int | None = Field(default=None, gt=0)
+    loudness: AudioLoudnessTargets | None = None
+
+    copy_subtitles: Literal[True] = True
+    copy_chapters: Literal[True] = True
+    copy_metadata: Literal[True] = True
+
+    never_overwrite: Literal[True] = True
+
+    @model_validator(mode="after")
+    def audio_action_fields_must_match(self) -> AudioRenderSpec:
+        if self.audio_action == "copy":
+            if self.audio_codec is not None:
+                raise ValueError("copy audio render must not set an audio codec")
+            if self.audio_bitrate is not None:
+                raise ValueError("copy audio render must not set an audio bitrate")
+            if self.loudness is not None:
+                raise ValueError("copy audio render must not set loudness targets")
+            return self
+        if self.audio_codec is None:
+            raise ValueError(f"{self.audio_action} audio render requires an audio codec")
+        if self.audio_bitrate is None:
+            raise ValueError(f"{self.audio_action} audio render requires an audio bitrate")
+        if self.audio_action == "normalize" and self.loudness is None:
+            raise ValueError("normalize audio render requires loudness targets")
+        if self.audio_action == "transcode" and self.loudness is not None:
+            raise ValueError("transcode audio render must not set loudness targets")
+        return self
+
+
 class ExecutionIdentity(BaseModel):
     schema_version: Literal[1] = EXECUTION_IDENTITY_SCHEMA_VERSION
 
     av1an_contract_version: int | None = None
     nvenc_contract_version: int | None = None
     ffmpeg_mux_contract_version: int
+    audio_render_contract_version: int | None = None
 
     av1an_version_family: str | None = None
-    backend: Literal["av1an", "ffmpeg_nvenc"] | None = None
+    backend: Literal["av1an", "ffmpeg_nvenc", "audio"] | None = None
 
     video_container: Literal["mkv"]
     final_container: Literal["mkv"]
@@ -260,6 +326,9 @@ class ExecutionRuntimePaths(BaseModel):
     mux_stdout_log: Path
     mux_stderr_log: Path
 
+    audio_measure_stdout_log: Path = cast(Path, None)
+    audio_measure_stderr_log: Path = cast(Path, None)
+
     av1an_stage_marker: Path = cast(Path, None)
     nvenc_stage_marker: Path = cast(Path, None)
     encode_result: Path
@@ -286,6 +355,8 @@ class ExecutionRuntimePaths(BaseModel):
             "vspipe_stderr_log",
             "nvenc_stdout_log",
             "nvenc_stderr_log",
+            "audio_measure_stdout_log",
+            "audio_measure_stderr_log",
             "av1an_stage_marker",
             "nvenc_stage_marker",
         ):
@@ -330,15 +401,17 @@ class EncodeResultReceipt(BaseModel):
 
     plan_hash: str
     av1an_spec_hash: str | None = None
-    backend: Literal["av1an", "ffmpeg_nvenc"] | None = None
+    backend: Literal["av1an", "ffmpeg_nvenc", "audio"] | None = None
     encoder_spec_hash: str | None = None
     mux_spec_hash: str
 
-    video_output_path: Path
-    video_output_size: int
+    video_output_path: Path | None = None
+    video_output_size: int | None = None
 
     final_output_path: Path
     final_output_size: int
+
+    measurement_json: str | None = None
 
     completed_at: datetime
 
@@ -394,7 +467,7 @@ class VapourSynthPlan(BaseModel):
 
 
 class TranscodePlan(BaseModel):
-    schema_version: Literal[5, 6] = 5
+    schema_version: Literal[5, 6, 7] = 5
     plan_hash: str
 
     input_path: Path
@@ -408,30 +481,33 @@ class TranscodePlan(BaseModel):
     profile_hash: str
     probe_hash: str
 
-    video: VideoPlan
+    video: VideoPlan = cast(VideoPlan, None)
     audio: AudioPlan | None
     subtitles: SubtitlePlan
 
     execution_identity: ExecutionIdentity
-    vapoursynth: VapourSynthPlan
-    backend: Literal["av1an", "ffmpeg_nvenc"] | None = None
+    vapoursynth: VapourSynthPlan = cast(VapourSynthPlan, None)
+    backend: Literal["av1an", "ffmpeg_nvenc", "audio"] | None = None
     av1an: Av1anCommandSpec = cast(Av1anCommandSpec, None)
     nvenc: NvencCommandSpec = cast(NvencCommandSpec, None)
-    mux: FfmpegMuxSpec
+    mux: FfmpegMuxSpec = cast(FfmpegMuxSpec, None)
+    audio_render: AudioRenderSpec = cast(AudioRenderSpec, None)
     runtime: ExecutionRuntimePaths
     validation: ValidationPolicy
     promotion: PromotionPolicy
     artifacts: PlanArtifactPaths
 
     @property
-    def encoding_backend(self) -> Literal["av1an", "ffmpeg_nvenc"]:
+    def encoding_backend(self) -> Literal["av1an", "ffmpeg_nvenc", "audio"]:
         return self.backend or "av1an"
 
     @property
     def video_output_path(self) -> Path:
         if self.encoding_backend == "av1an":
             return self.av1an.video_output_path
-        return self.nvenc.video_output_path
+        if self.encoding_backend == "ffmpeg_nvenc":
+            return self.nvenc.video_output_path
+        raise ValueError("Audio plans do not produce a video intermediate")
 
     @model_validator(mode="after")
     def required_execution_paths_must_match(self) -> TranscodePlan:
@@ -446,22 +522,54 @@ class TranscodePlan(BaseModel):
         elif self.backend == "ffmpeg_nvenc":
             if nvenc is None or av1an is not None:
                 raise ValueError("NVENC plans require only an NVENC command")
-        else:
+        elif self.backend == "audio":
+            if self.schema_version != 7:
+                raise ValueError("Audio plans require plan schema version 7")
+            if av1an is not None or nvenc is not None:
+                raise ValueError("Audio plans must not contain a video encoder command")
+            return self._validate_audio_paths()
+        elif self.schema_version == 6:
             raise ValueError("Version 6 plans require an explicit backend")
+        else:
+            raise ValueError("Version 7 plans require a supported backend")
+
+        video = cast(VideoPlan | None, self.__dict__.get("video"))
+        vapoursynth = cast(VapourSynthPlan | None, self.__dict__.get("vapoursynth"))
+        mux = cast(FfmpegMuxSpec | None, self.__dict__.get("mux"))
+        if video is None or vapoursynth is None or mux is None:
+            raise ValueError("Video plans require video, VapourSynth, and mux settings")
+        if cast(AudioRenderSpec | None, self.__dict__.get("audio_render")) is not None:
+            raise ValueError("Video plans must not contain an audio render spec")
 
         encoder = av1an if self.encoding_backend == "av1an" else nvenc
         if encoder is None:
             raise ValueError("Plan is missing its video encoder command")
-        if encoder.input_path != self.vapoursynth.script_path:
+        if encoder.input_path != vapoursynth.script_path:
             raise ValueError("Encoder input_path must match VapourSynth script_path")
         if encoder.video_output_path == self.output_path:
             raise ValueError("Video output path must differ from final output_path")
-        if self.mux.video_input_path != encoder.video_output_path:
+        if mux.video_input_path != encoder.video_output_path:
             raise ValueError("Mux video_input_path must match encoder video_output_path")
-        if self.mux.source_input_path != self.input_path:
+        if mux.source_input_path != self.input_path:
             raise ValueError("Mux source_input_path must match plan input_path")
-        if self.mux.output_path != self.output_path:
+        if mux.output_path != self.output_path:
             raise ValueError("Mux output_path must match plan output_path")
+        return self
+
+    def _validate_audio_paths(self) -> TranscodePlan:
+        render = cast(AudioRenderSpec | None, self.__dict__.get("audio_render"))
+        if render is None:
+            raise ValueError("Audio plans require an audio render spec")
+        if self.__dict__.get("vapoursynth") is not None or self.__dict__.get("mux") is not None:
+            raise ValueError("Audio plans must not contain VapourSynth or mux settings")
+        if self.audio is None:
+            raise ValueError("Audio plans require a selected audio stream")
+        if render.input_path != self.input_path:
+            raise ValueError("Audio render input_path must match plan input_path")
+        if render.output_path != self.output_path:
+            raise ValueError("Audio render output_path must match plan output_path")
+        if render.audio_stream_index != self.audio.source_stream_index:
+            raise ValueError("Audio render stream index must match the selected audio stream")
         return self
 
     @model_serializer(mode="wrap")
@@ -473,6 +581,10 @@ class TranscodePlan(BaseModel):
         if self.schema_version == 5:
             payload.pop("backend", None)
             payload.pop("nvenc", None)
-        else:
+            payload.pop("audio_render", None)
+        elif self.schema_version == 6:
             payload.pop("av1an", None)
+            payload.pop("audio_render", None)
+        else:
+            payload = {key: value for key, value in payload.items() if value is not None}
         return payload

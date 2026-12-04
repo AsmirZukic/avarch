@@ -3,6 +3,7 @@ from pathlib import Path
 from avarch.contracts import (
     ALEMBIC_BASELINE_REVISION,
     ALEMBIC_HEAD_REVISION,
+    AUDIO_RENDER_SPEC_HASH_CONTRACT,
     AV1AN_SPEC_HASH_CONTRACT,
     EXECUTION_IDENTITY_HASH_CONTRACT,
     FFMPEG_MUX_SPEC_HASH_CONTRACT,
@@ -20,8 +21,8 @@ from avarch.contracts import (
 
 
 def test_current_hash_contracts_are_single_baseline() -> None:
-    assert QUEUE_CONTRACT == "queue-job-v1"
-    assert WORK_KEY_CONTRACT == "work-v5"
+    assert QUEUE_CONTRACT == "queue-job-v2"
+    assert WORK_KEY_CONTRACT == "work-v6"
     assert VAPOURSYNTH_TEMPLATE_HASH_CONTRACT == "vpy-template-v1"
     assert VAPOURSYNTH_SCRIPT_HASH_CONTRACT == "vpy-script-v1"
     assert VAPOURSYNTH_IDENTITY_HASH_CONTRACT == "vpy-identity-v1"
@@ -31,6 +32,7 @@ def test_current_hash_contracts_are_single_baseline() -> None:
     assert AV1AN_SPEC_HASH_CONTRACT == "av1an-spec-v1"
     assert NVENC_SPEC_HASH_CONTRACT == "nvenc-spec-v1"
     assert FFMPEG_MUX_SPEC_HASH_CONTRACT == "ffmpeg-mux-spec-v1"
+    assert AUDIO_RENDER_SPEC_HASH_CONTRACT == "audio-render-spec-v1"
     assert VALIDATION_POLICY_HASH_CONTRACT == "validation-policy-v2"
     assert PROMOTION_POLICY_HASH_CONTRACT == "promotion-policy-v1"
 

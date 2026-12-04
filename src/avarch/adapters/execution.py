@@ -20,6 +20,11 @@ from typing import BinaryIO, Literal, cast
 
 from pydantic import BaseModel, ValidationError
 
+from avarch.adapters.audio import (
+    build_audio_render_command,
+    build_loudnorm_measure_command,
+    parse_loudnorm_measurement,
+)
 from avarch.adapters.filesystem.scanner import create_file_snapshot
 from avarch.adapters.nvenc import detect_nvenc_capability
 from avarch.adapters.progress.av1an_tty import (
@@ -31,12 +36,14 @@ from avarch.adapters.progress.ffmpeg import FfmpegProgressParser, FfmpegProgress
 from avarch.application.planning import SUPPORTED_AV1AN_VERSION_FAMILY
 from avarch.application.progress import ProgressSink, publish_progress_safely
 from avarch.contracts import (
+    AUDIO_RENDER_SPEC_HASH_CONTRACT,
     AV1AN_SPEC_HASH_CONTRACT,
     FFMPEG_MUX_SPEC_HASH_CONTRACT,
     NVENC_SPEC_HASH_CONTRACT,
 )
 from avarch.domain.progress import ProgressPhase, ProgressSnapshot, ProgressSource, ProgressUnit
 from avarch.models.execution import (
+    AudioStageError,
     Av1anStageError,
     ExecutionInterruptedError,
     InvalidExecutionPlanError,
@@ -52,9 +59,11 @@ from avarch.models.execution import (
     WorkDirectoryConflictError,
 )
 from avarch.models.plan import (
+    AUDIO_RENDER_CONTRACT_VERSION,
     AV1AN_COMMAND_CONTRACT_VERSION,
     FFMPEG_MUX_CONTRACT_VERSION,
     NVENC_COMMAND_CONTRACT_VERSION,
+    AudioRenderSpec,
     Av1anCommandSpec,
     Av1anStageMarker,
     EncodeExecutionStatus,
@@ -374,6 +383,11 @@ def build_mux_spec_hash(spec: FfmpegMuxSpec) -> str:
     return hashlib.blake2b(payload, digest_size=32).hexdigest()
 
 
+def build_audio_spec_hash(spec: AudioRenderSpec) -> str:
+    payload = f"{AUDIO_RENDER_SPEC_HASH_CONTRACT}\0".encode() + canonical_json(spec).encode("utf-8")
+    return hashlib.blake2b(payload, digest_size=32).hexdigest()
+
+
 def build_process_tail(data: bytes, *, max_bytes: int = MAX_PROCESS_TAIL_BYTES) -> str:
     tail = data[-max_bytes:]
     if len(data) > max_bytes:
@@ -387,6 +401,12 @@ def execute_plan(
     cancellation_token: ProcessCancellationToken | None = None,
     progress_sink: ProgressSink | None = None,
 ) -> EncodeExecutionStatus:
+    if plan.encoding_backend == "audio":
+        return _execute_audio_plan(
+            plan,
+            cancellation_token=cancellation_token,
+            progress_sink=progress_sink,
+        )
     if plan.encoding_backend == "ffmpeg_nvenc":
         return _execute_nvenc_plan(
             plan,
@@ -588,6 +608,153 @@ def _execute_nvenc_plan(
     return "completed"
 
 
+def _execute_audio_plan(
+    plan: TranscodePlan,
+    *,
+    cancellation_token: ProcessCancellationToken | None,
+    progress_sink: ProgressSink | None,
+) -> EncodeExecutionStatus:
+    spec = plan.audio_render
+    if (
+        plan.execution_identity.audio_render_contract_version
+        != AUDIO_RENDER_CONTRACT_VERSION
+    ):
+        raise InvalidExecutionPlanError("Plan audio render contract is unsupported.")
+
+    spec_hash = build_audio_spec_hash(spec)
+    if _valid_audio_receipt(plan, audio_spec_hash=spec_hash):
+        return "already_complete"
+    if plan.output_path.exists():
+        raise WorkDirectoryConflictError(
+            f"Final output exists without a valid execution receipt: {plan.output_path}"
+        )
+
+    preflight_execution(plan)
+    plan.temp_dir.mkdir(parents=True, exist_ok=True)
+    plan.runtime.runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    measurement = None
+    measurement_payload: str | None = None
+    if spec.audio_action == "normalize" and spec.normalize_mode == "two-pass":
+        measure_stdout = _required_path(
+            plan.runtime.audio_measure_stdout_log, "audio measurement stdout log"
+        )
+        measure_stderr = _required_path(
+            plan.runtime.audio_measure_stderr_log, "audio measurement stderr log"
+        )
+        measure_command = build_loudnorm_measure_command(spec)
+        _publish_execution_phase(progress_sink, ProgressPhase.PREPARING)
+        exit_code = _run_process(
+            measure_command,
+            cwd=plan.temp_dir,
+            stdout_log=measure_stdout,
+            stderr_log=measure_stderr,
+            plan_hash=plan.plan_hash,
+            command_hash=_command_hash(measure_command),
+            cancellation_token=cancellation_token,
+            progress_sink=progress_sink,
+            progress_phase=ProgressPhase.PREPARING,
+        )
+        if exit_code != 0:
+            tail = _read_tail(measure_stderr)
+            raise AudioStageError(
+                f"Loudness measurement failed with exit code {exit_code}.\n{tail}"
+            )
+        measurement = parse_loudnorm_measurement(_read_tail(measure_stderr))
+        measurement_payload = canonical_json(measurement.as_payload())
+
+    temporary_output = create_mux_temporary_path(plan.output_path)
+    _validate_mux_temporary_path(plan, temporary_output)
+    try:
+        command = build_audio_render_command(
+            spec,
+            str(temporary_output),
+            measurement=measurement,
+        )
+        progress = (
+            _FfmpegProgressCollector(
+                progress_sink,
+                total_seconds=plan.validation.source_duration_seconds,
+                phase=ProgressPhase.MUXING,
+            )
+            if progress_sink is not None
+            else None
+        )
+        _publish_execution_phase(progress_sink, ProgressPhase.MUXING)
+        exit_code = _run_process(
+            command,
+            cwd=plan.temp_dir,
+            stdout_log=plan.runtime.mux_stdout_log,
+            stderr_log=plan.runtime.mux_stderr_log,
+            plan_hash=plan.plan_hash,
+            command_hash=_command_hash(command),
+            cancellation_token=cancellation_token,
+            progress_sink=progress_sink,
+            progress_phase=ProgressPhase.MUXING,
+            output_callback=progress.callback if progress is not None else None,
+        )
+        if progress is not None:
+            progress.flush()
+        if exit_code != 0:
+            tail = _read_tail(plan.runtime.mux_stderr_log)
+            raise AudioStageError(f"FFmpeg audio render failed with exit code {exit_code}.\n{tail}")
+        final_output_size = _require_nonempty_file(
+            temporary_output,
+            label="temporary audio render output",
+        )
+        os.replace(temporary_output, plan.output_path)
+    finally:
+        temporary_output.unlink(missing_ok=True)
+
+    _write_audio_receipt(
+        plan,
+        audio_spec_hash=spec_hash,
+        final_output_size=final_output_size,
+        measurement_payload=measurement_payload,
+    )
+    return "completed"
+
+
+def _write_audio_receipt(
+    plan: TranscodePlan,
+    *,
+    audio_spec_hash: str,
+    final_output_size: int,
+    measurement_payload: str | None,
+) -> None:
+    receipt = EncodeResultReceipt(
+        schema_version=2,
+        backend="audio",
+        plan_hash=plan.plan_hash,
+        encoder_spec_hash=audio_spec_hash,
+        mux_spec_hash=audio_spec_hash,
+        measurement_json=measurement_payload,
+        final_output_path=plan.output_path,
+        final_output_size=final_output_size,
+        completed_at=_utc_now(),
+    )
+    _write_json_atomically(plan.runtime.encode_result, receipt)
+
+
+def _valid_audio_receipt(plan: TranscodePlan, *, audio_spec_hash: str) -> bool:
+    receipt = _read_model(plan.runtime.encode_result, EncodeResultReceipt)
+    if receipt is None or receipt.schema_version != 2:
+        return False
+    if receipt.backend != "audio":
+        return False
+    if receipt.plan_hash != plan.plan_hash:
+        return False
+    if receipt.encoder_spec_hash != audio_spec_hash or receipt.mux_spec_hash != audio_spec_hash:
+        return False
+    if receipt.final_output_path != plan.output_path:
+        return False
+    try:
+        stat_result = plan.output_path.stat()
+    except OSError:
+        return False
+    return stat_result.st_size == receipt.final_output_size and stat_result.st_size > 0
+
+
 def _publish_execution_phase(
     progress_sink: ProgressSink | None,
     phase: ProgressPhase,
@@ -634,6 +801,11 @@ def preflight_execution(plan: TranscodePlan) -> None:
         raise InvalidExecutionPlanError("Plan FFmpeg mux contract is unsupported.")
     _preflight_source_fingerprint(plan)
     _validate_plan_path_safety(plan)
+
+    if plan.encoding_backend == "audio":
+        _preflight_audio_render(plan)
+        return
+
     _preflight_tool(plan.mux.executable, required=True)
 
     if plan.encoding_backend == "av1an":
@@ -725,6 +897,9 @@ def _preflight_source_fingerprint(plan: TranscodePlan) -> None:
 
 
 def _validate_plan_path_safety(plan: TranscodePlan) -> None:
+    if plan.encoding_backend == "audio":
+        _validate_audio_plan_path_safety(plan)
+        return
     work_dir = plan.temp_dir
     runtime_dir = plan.runtime.runtime_dir
     encoder = plan.av1an if plan.encoding_backend == "av1an" else plan.nvenc
@@ -786,15 +961,51 @@ def _validate_plan_path_safety(plan: TranscodePlan) -> None:
             )
 
 
+def _validate_audio_plan_path_safety(plan: TranscodePlan) -> None:
+    spec = plan.audio_render
+    if spec.output_path == plan.input_path:
+        raise InvalidExecutionPlanError("Output path must not equal source path.")
+    if spec.working_directory != plan.temp_dir:
+        raise InvalidExecutionPlanError(
+            "Audio render working directory must be under the work directory."
+        )
+    for label, path in (
+        ("final output", plan.output_path),
+        ("audio render working directory", spec.working_directory),
+        ("runtime directory", plan.runtime.runtime_dir),
+    ):
+        if not _is_relative_to(path, plan.temp_dir):
+            raise InvalidExecutionPlanError(
+                f"{label} path must be under the work directory: {path}"
+            )
+    runtime_paths: list[tuple[str, Path | None]] = [
+        ("render stdout log", plan.runtime.mux_stdout_log),
+        ("render stderr log", plan.runtime.mux_stderr_log),
+        ("measurement stdout log", plan.runtime.audio_measure_stdout_log),
+        ("measurement stderr log", plan.runtime.audio_measure_stderr_log),
+        ("encode receipt", plan.runtime.encode_result),
+    ]
+    for label, path in runtime_paths:
+        if path is None:
+            raise InvalidExecutionPlanError(f"{label} path is missing")
+        if not _is_relative_to(path, plan.runtime.runtime_dir):
+            raise InvalidExecutionPlanError(
+                f"{label} path must be under the runtime directory: {path}"
+            )
+
+
 def _validate_mux_temporary_path(plan: TranscodePlan, temporary_output: Path) -> None:
     if temporary_output.exists():
         raise WorkDirectoryConflictError(f"Mux temporary output already exists: {temporary_output}")
     if temporary_output == plan.output_path:
         raise InvalidExecutionPlanError("Mux temporary output must differ from final output.")
-    if temporary_output == plan.input_path or temporary_output == plan.video_output_path:
-        raise InvalidExecutionPlanError(
-            "Mux temporary output must differ from source and video input."
-        )
+    if temporary_output == plan.input_path:
+        raise InvalidExecutionPlanError("Mux temporary output must differ from the source.")
+    if (
+        plan.encoding_backend != "audio"
+        and temporary_output == plan.video_output_path
+    ):
+        raise InvalidExecutionPlanError("Mux temporary output must differ from the video input.")
     if _resolved(temporary_output.parent) != _resolved(plan.output_path.parent):
         raise InvalidExecutionPlanError("Mux temporary output must be beside the final output.")
     if not _is_relative_to(temporary_output, plan.temp_dir):
@@ -829,6 +1040,38 @@ def _preflight_ffmpeg_version(executable: str) -> None:
     _tool_version_output(executable, version_args=("-version",))
 
 
+def _preflight_audio_render(plan: TranscodePlan) -> None:
+    spec = plan.audio_render
+    _preflight_tool(spec.executable, required=True)
+    _preflight_ffmpeg_version(spec.executable)
+    if spec.audio_action == "copy":
+        return
+    source_codec = _normalize_codec_name(plan.audio.source_codec) if plan.audio else None
+    if source_codec is not None:
+        decoders = _ffmpeg_codec_names(spec.executable, "-decoders")
+        if source_codec not in decoders:
+            raise ToolUnavailableError(
+                "Planned audio transcode requires an FFmpeg decoder that is not available: "
+                f"{source_codec}."
+            )
+    target_codec = _normalize_codec_name(spec.audio_codec)
+    if target_codec is None:
+        raise InvalidExecutionPlanError("Audio render settings are incomplete.")
+    encoders = _ffmpeg_codec_names(spec.executable, "-encoders")
+    if target_codec not in encoders:
+        raise ToolUnavailableError(
+            "Planned audio transcode requires an FFmpeg encoder that is not available: "
+            f"{target_codec}. Install an FFmpeg build with this encoder, or choose a supported "
+            "profile audio codec."
+        )
+    if spec.audio_action == "normalize" and "loudnorm" not in _ffmpeg_filter_names(
+        spec.executable
+    ):
+        raise ToolUnavailableError(
+            "Audio normalization requires the FFmpeg loudnorm filter, which is not available."
+        )
+
+
 def _preflight_ffmpeg_audio_codecs(plan: TranscodePlan) -> None:
     if plan.audio is None:
         return
@@ -850,6 +1093,19 @@ def _preflight_ffmpeg_audio_codecs(plan: TranscodePlan) -> None:
             f"{target_codec}. Install an FFmpeg build with this encoder, or choose a supported "
             "profile audio codec."
         )
+
+
+def _ffmpeg_filter_names(executable: str) -> set[str]:
+    output = _tool_version_output(executable, version_args=("-filters",))
+    names: set[str] = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or "->" not in parts[2]:
+            continue
+        names.add(parts[1].strip().lower())
+    if not names:
+        raise ToolUnavailableError(f"{executable} -filters produced no filter listing.")
+    return names
 
 
 def _ffmpeg_codec_names(executable: str, argument: str) -> set[str]:
@@ -921,8 +1177,15 @@ def _tool_version_output(
 
 
 class _FfmpegProgressCollector:
-    def __init__(self, progress_sink: ProgressSink, *, total_seconds: float | None) -> None:
+    def __init__(
+        self,
+        progress_sink: ProgressSink,
+        *,
+        total_seconds: float | None,
+        phase: ProgressPhase = ProgressPhase.ENCODING,
+    ) -> None:
         self._progress_sink = progress_sink
+        self._phase = phase
         self._total_seconds = total_seconds if total_seconds and total_seconds > 0 else None
         self._parser = FfmpegProgressParser()
         self._lock = threading.Lock()
@@ -948,7 +1211,7 @@ class _FfmpegProgressCollector:
         publish_progress_safely(
             self._progress_sink,
             ProgressSnapshot(
-                phase=ProgressPhase.ENCODING,
+                phase=self._phase,
                 current=current,
                 total=self._total_seconds,
                 unit=(

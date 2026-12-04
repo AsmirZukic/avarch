@@ -263,7 +263,7 @@ frame-processing pipeline.
 Profiles are TOML documents with `schema_version = 1`. They control these
 implemented fields:
 
-- `backend`: `av1an` or `ffmpeg_nvenc`.
+- `backend`: `av1an`, `ffmpeg_nvenc`, or `audio`.
 - `container`: currently `mkv`.
 - `match.video_codec_not`: skip sources whose primary video codec matches.
 - `video.max_width`: even target width ceiling.
@@ -281,6 +281,9 @@ implemented fields:
   scene-change threshold. The built-in NVENC profile uses GPU OpenCL tone mapping;
   SDR sources bypass it.
 - `audio.codec`, `audio.bitrate`, `audio.channels`, `audio.languages`.
+- `audio.normalize`: enable loudness normalization (audio backend only).
+- `audio.loudness.i`, `audio.loudness.tp`, `audio.loudness.lra`, and
+  `audio.loudness.mode` (`two-pass` or `single-pass`).
 - `subtitles.languages` and `subtitles.keep_forced`.
 - `vapoursynth.mode`: `generated`, `custom_filter`, or `custom_template`.
 - `vapoursynth.script`, `vapoursynth.entrypoint`, `vapoursynth.template`, and
@@ -293,6 +296,8 @@ Built-in profiles in this alpha:
 
 - `av1_1080p_sdr`: general-purpose CPU 1080p SDR AV1 archival profile.
 - `av1_nvenc_1080p_sdr`: conservative NVIDIA AV1 NVENC profile.
+- `audio_normalize`: audio-only loudness normalization; the video stream is
+  copied and never re-encoded.
 - `default`: built-in alias with the same settings as `av1_1080p_sdr`.
 
 See [NVIDIA NVENC backend](docs/nvenc.md) for GPU prerequisites, Docker startup,
@@ -340,6 +345,61 @@ execution identity hash, VapourSynth identity hash, and source filesystem
 fingerprint. Existing queued jobs keep the plan artifact they were queued with;
 running `avarch plan --profile NAME` after editing a profile creates a new plan
 identity and supersedes earlier current plans for the same file/profile.
+
+### Audio-Only Normalization
+
+Some files do not need a new video bitstream. They need a sane audio level, or
+they need the commentary and dub tracks dropped. The `audio` backend does exactly
+that and never touches the picture:
+
+- The primary video stream is stream-copied with `-c:v copy`. A source with no
+  video stream produces an output with no video stream.
+- Exactly one audio stream is selected with the same language, commentary,
+  default, and index ranking used for video profiles.
+- That stream is either re-encoded through FFmpeg `loudnorm` (`normalize = true`)
+  or stream-copied unchanged (`codec = "copy"`, useful for "keep only this
+  track" workflows).
+- Subtitles, chapters, and global metadata are copied.
+
+Profile shape:
+
+```toml
+schema_version = 1
+name = "audio_normalize"
+backend = "audio"
+container = "mkv"
+
+[audio]
+codec = "libopus"
+bitrate = "160k"
+# Omit channels to keep the source layout instead of downmixing.
+normalize = true
+languages = []            # empty means "any", ranked by commentary/default/index
+
+[audio.loudness]
+i = -16.0
+tp = -1.5
+lra = 11.0
+mode = "two-pass"         # measure first, then apply linear normalization
+
+[promotion]
+require_smaller = false   # normalization does not target smaller files
+```
+
+Run it like any other profile:
+
+```sh
+avarch scan
+avarch probe
+avarch plan --profile audio_normalize --file some.mkv
+avarch workflow run --profile audio_normalize --file some.mkv --confirm
+```
+
+The plan exposes the same review surface as video plans, and promotion writes
+`<source-stem>.avarch-audio.mkv` next to the original. Audio plans are limited to
+`keep-original` promotion because full-decode replacement evidence currently
+proves video coverage only; in-place replacement for audio plans is not offered
+yet.
 
 ### First-Class Custom `.vpy` Templates
 
@@ -623,9 +683,10 @@ A plan is the resolved intent for one source file and one profile. It contains:
 - Probe hash and profile hash.
 - Video target codec, dimensions, pixel format, and VapourSynth mode.
 - Audio and subtitle stream decisions.
-- Generated VapourSynth script path.
-- Backend-specific Av1an or NVENC video command specification.
-- FFmpeg mux command specification.
+- Generated VapourSynth script path (video backends only).
+- Backend-specific Av1an or NVENC video command specification, or the audio
+  render specification for `backend = "audio"`.
+- FFmpeg mux command specification (video backends only).
 - Validation policy.
 - Promotion policy.
 - Runtime and artifact paths.
@@ -640,11 +701,12 @@ Plans are persisted in the database and written as JSON under:
 The same directory includes:
 
 ```text
-<source-stem>.vpy
-av1an.command.json OR nvenc.command.json
+<source-stem>.vpy                  # video profiles only
+av1an.command.json OR nvenc.command.json   # video profiles only
+audio.command.json                 # audio profiles only
 validation-policy.json
-vpy/environment-lock.toml
-vpy/snapshot.json
+vpy/environment-lock.toml          # video profiles only
+vpy/snapshot.json                  # video profiles only
 ```
 
 Inspect plans:
@@ -662,7 +724,8 @@ the plan artifact recorded on the job.
 Execution identity captures backend-specific command contracts, FFmpeg mux
 contract version, supported tool expectations, final container, no-overwrite
 behavior, and mux policy. Version 5 plans remain Av1an plans; NVENC plans use
-schema version 6 and are never inferred from legacy data. Duplicate work is avoided by
+schema version 6 and are never inferred from legacy data. Audio plans use schema
+version 7 and contain no video encoder command. Duplicate work is avoided by
 plan hashes and queue keys; attempting to enqueue the same current plan again is
 reported as already queued or already completed.
 
@@ -909,7 +972,10 @@ delete_rejected_output = true
 ```
 
 By default, outputs must be smaller and must save at least 5 percent. A file
-that is only 0.1 percent smaller is rejected by default. `REJECT_NOT_SMALLER`
+that is only 0.1 percent smaller is rejected by default. Omit
+`minimum_savings_percent` to disable the savings floor, and set
+`require_smaller = false` for work such as audio normalization that does not
+target a smaller file (the built-in `audio_normalize` profile does this). `REJECT_NOT_SMALLER`
 sets the outcome reason `skipped_size_not_smaller`; insufficient savings sets
 `skipped_minimum_savings_not_met`. When `delete_rejected_output` is true, the
 rejected encoded temp file is deleted and the original remains untouched. If
@@ -944,7 +1010,7 @@ Promotion modes:
 
 | Mode | Final path | Original behavior |
 | --- | --- | --- |
-| `keep-original` | Sibling named `<stem>.av1.mkv` | Original remains in place. |
+| `keep-original` | Sibling named `<stem>.av1.mkv` (`<stem>.avarch-audio.mkv` for audio profiles) | Original remains in place. |
 | `move-original-to-backup` | Original source path | Original is moved to `<original>.avarch-original`. |
 | `replace-atomic` | Original source path | Atomic replacement with a retained hard-link backup unless deletion is separately approved. |
 
