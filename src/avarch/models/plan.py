@@ -118,6 +118,7 @@ class AudioPlan(BaseModel):
     source_codec: str | None
     source_language: str | None
     source_channels: int | None
+    source_bit_rate: int | None = Field(default=None, ge=0)
     source_title: str | None
     source_commentary: bool
 
@@ -156,6 +157,7 @@ class AudioRenderSpec(BaseModel):
     input_path: Path
     output_path: Path
     working_directory: Path
+    container: Literal["mkv", "mp4"] = "mkv"
 
     video_stream_index: int | None = Field(default=None, ge=0)
     audio_stream_index: int = Field(ge=0)
@@ -207,7 +209,7 @@ class ExecutionIdentity(BaseModel):
     backend: Literal["av1an", "ffmpeg_nvenc", "audio"] | None = None
 
     video_container: Literal["mkv"]
-    final_container: Literal["mkv"]
+    final_container: Literal["mkv"] | None = None
 
     identity_hash: str
 
@@ -500,6 +502,15 @@ class TranscodePlan(BaseModel):
     @property
     def encoding_backend(self) -> Literal["av1an", "ffmpeg_nvenc", "audio"]:
         return self.backend or "av1an"
+
+    @property
+    def output_container(self) -> Literal["mkv", "mp4"]:
+        if self.encoding_backend == "audio":
+            return self.audio_render.container
+        container = self.execution_identity.final_container
+        if container is None:
+            raise ValueError("Video plans must declare their final container")
+        return container
 
     @property
     def video_output_path(self) -> Path:

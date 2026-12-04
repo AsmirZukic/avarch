@@ -178,8 +178,13 @@ def validate_replacement_media(
     duration_seconds: float,
     source_video_index: int | None = None,
     source_audio_index: int | None = None,
+    expect_video: bool = True,
 ) -> dict[str, object]:
-    """Decode both files and compare every video frame's relative presentation time.
+    """Decode both files and compare their timelines before replacement.
+
+    With ``expect_video`` the comparison walks every decoded video frame and
+    requires identical relative presentation times; audio-only replacements skip
+    the video walk and require matching decoded audio coverage instead.
 
     Exact frame counts deliberately fail closed for frame-rate-changing workflows;
     such transformations need an explicit future coverage policy, not a bypass.
@@ -187,6 +192,10 @@ def validate_replacement_media(
     """
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
         raise ReplacementValidationError("Replacement needs a finite positive source duration.")
+    if not expect_video and source_audio_index is None:
+        raise ReplacementValidationError(
+            "Audio-only replacement evidence requires the selected audio stream."
+        )
     timeout = max(120.0, duration_seconds * 30)
     with tempfile.TemporaryFile() as sink:
         for path in (source, output):
@@ -201,11 +210,17 @@ def validate_replacement_media(
                     "explode",
                     "-i",
                     str(path),
-                    "-map",
-                    (
-                        f"0:{source_video_index}"
-                        if path == source and source_video_index is not None
-                        else "0:v:0"
+                    *(
+                        [
+                            "-map",
+                            (
+                                f"0:{source_video_index}"
+                                if path == source and source_video_index is not None
+                                else "0:v:0"
+                            ),
+                        ]
+                        if expect_video
+                        else []
                     ),
                     "-map",
                     "0:a?",
@@ -213,8 +228,7 @@ def validate_replacement_media(
                     "-dn",
                     "-max_error_rate",
                     "0",
-                    "-fps_mode",
-                    "passthrough",
+                    *(["-fps_mode", "passthrough"] if expect_video else []),
                     "-f",
                     "null",
                     "-",
@@ -222,6 +236,28 @@ def validate_replacement_media(
                 stdout=sink,
                 timeout=timeout,
             )
+    audio_evidence = None
+    video_evidence: dict[str, object] | None = None
+    if not expect_video:
+        assert source_audio_index is not None
+        audio_evidence = _compare_audio(
+            source,
+            output,
+            source_stream=str(source_audio_index),
+            source_video_start=0.0,
+            output_video_start=0.0,
+            timeout=timeout,
+        )
+        return {
+            "version": 1,
+            "audio_coverage": audio_evidence,
+            "video_coverage": None,
+            "full_decode": True,
+            "decoded_video_frames": None,
+            "source_span_seconds": None,
+            "output_span_seconds": None,
+            "max_timestamp_delta_seconds": None,
+        }
     with tempfile.TemporaryFile() as source_frames, tempfile.TemporaryFile() as output_frames:
         _frames(
             source,
@@ -255,7 +291,6 @@ def validate_replacement_media(
         frame_interval = source_span / (count - 1) if count > 1 else 0.0
         if abs(source_span + frame_interval - duration_seconds) > max(0.25, frame_interval * 2):
             raise ReplacementValidationError("Decoded source does not cover the planned duration.")
-        audio_evidence = None
         if source_audio_index is not None:
             assert source_start is not None and output_start is not None
             audio_evidence = _compare_audio(
@@ -266,12 +301,16 @@ def validate_replacement_media(
                 output_video_start=output_start,
                 timeout=timeout,
             )
-        return {
-            "version": 1,
-            "audio_coverage": audio_evidence,
-            "full_decode": True,
+        video_evidence = {
             "decoded_video_frames": count,
             "source_span_seconds": source_span,
             "output_span_seconds": output_span,
             "max_timestamp_delta_seconds": max_delta,
         }
+    return {
+        "version": 1,
+        "audio_coverage": audio_evidence,
+        "video_coverage": video_evidence,
+        "full_decode": True,
+        **video_evidence,
+    }

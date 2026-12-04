@@ -6,18 +6,19 @@ tags = ["audio", "normalize", "loudness", "no-video-encode"]
 known_limitations = [
   "Re-encodes the selected audio stream; it is not bitstream-preserving.",
   "Video is stream-copied, never downscaled or re-encoded.",
+  "Downmixes the selected audio track to stereo.",
   "Only one audio track is kept.",
-  "Promotion is limited to keep-original.",
   "loudnorm supports at most 5.1 channel layouts; wider layouts are rejected by FFmpeg.",
-  "Lossy audio encoders overshoot the true-peak target; the default -2 dBTP leaves headroom for that.",
+  "A limiter adds 2 dB of headroom below the true-peak target so lossy encoders do not clip.",
 ]
 
 backend = "audio"
 container = "mkv"
 
 [audio]
-codec = "libopus"
-bitrate = "160k"
+codec = "auto"
+bitrate = "auto"
+channels = 2
 normalize = true
 languages = []
 

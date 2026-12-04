@@ -225,6 +225,7 @@ def _normalize_audio_stream(stream: Mapping[str, Any]) -> AudioStream:
         codec=_clean_text(stream.get("codec_name")),
         language=_normalize_language(tags.get("language")),
         channels=_parse_optional_int(stream.get("channels"), allow_negative=False),
+        bit_rate=_parse_optional_int(stream.get("bit_rate"), allow_negative=False),
         title=title,
         default=_parse_bool(_mapping_or_empty(stream.get("disposition")).get("default")),
         forced=_parse_bool(_mapping_or_empty(stream.get("disposition")).get("forced")),

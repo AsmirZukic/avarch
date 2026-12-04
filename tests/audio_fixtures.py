@@ -24,6 +24,7 @@ def audio_profile_document_data(
     channels: int | None = None,
     languages: list[str] | None = None,
     normalize: bool = True,
+    container: str = "mkv",
     **audio_overrides: Any,
 ) -> dict[str, Any]:
     audio: dict[str, Any] = {
@@ -40,7 +41,7 @@ def audio_profile_document_data(
         "schema_version": 1,
         "name": name,
         "backend": "audio",
-        "container": "mkv",
+        "container": container,
         "audio": audio,
     }
 

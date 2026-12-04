@@ -359,6 +359,10 @@ that and never touches the picture:
 - That stream is either re-encoded through FFmpeg `loudnorm` (`normalize = true`)
   or stream-copied unchanged (`codec = "copy"`, useful for "keep only this
   track" workflows).
+- `channels = 2` downmixes before normalization, so the loudness measurement and
+  limiter see the stereo signal that is actually encoded.
+- The output container is the profile container (`mkv` for the built-in profile),
+  so audio normalization never leaves an MP4 behind.
 - Subtitles, chapters, and global metadata are copied.
 
 Profile shape:
@@ -370,9 +374,9 @@ backend = "audio"
 container = "mkv"
 
 [audio]
-codec = "libopus"
-bitrate = "160k"
-# Omit channels to keep the source layout instead of downmixing.
+codec = "auto"          # mkv -> libopus, mp4 -> aac
+bitrate = "auto"        # source bitrate, floored per codec, capped at 512k
+channels = 2            # omit to keep the source layout
 normalize = true
 languages = []            # empty means "any", ranked by commentary/default/index
 
@@ -392,21 +396,25 @@ Run it like any other profile:
 avarch scan
 avarch probe
 avarch plan --profile audio_normalize --file some.mkv
-avarch workflow run --profile audio_normalize --file some.mkv --confirm
+avarch workflow run --profile audio_normalize --file some.mkv
+avarch promote JOB_ID --mode replace-atomic --confirm --delete-backup
 ```
 
-The plan exposes the same review surface as video plans, and promotion writes
-`<source-stem>.avarch-audio.mkv` next to the original. Audio plans are limited to
-`keep-original` promotion because full-decode replacement evidence currently
-proves video coverage only; in-place replacement for audio plans is not offered
-yet.
+The plan exposes the same review surface as video plans. Keep-original promotion
+writes `<source-stem>.avarch-audio.mkv` next to the original. In-place
+`replace-atomic` promotion is supported for audio plans because replacement
+evidence now decodes both files and compares the selected audio stream's decoded
+coverage (and the copied video's frame timeline when a video stream exists).
+`--delete-backup` removes the retained original once the new file is verified,
+which keeps a library's disk usage flat instead of doubling it. A promoted file
+keeps its source path; rename `.mp4` sources to `.mkv` after replacement if the
+library should contain only `.mkv` names.
 
 The true-peak target is a target, not a guarantee: two-pass `loudnorm` hits it in
-linear mode, but lossy encoders such as Opus overshoot it by roughly 1 to 2 dB on
-dense material. The built-in profile uses `-2.0 dBTP` so encoded output stays at
-or below full scale on typical sources; check the output with
-`ffmpeg -i output -af loudnorm=print_format=json -f null -` if peak headroom is
-critical.
+linear mode, but lossy encoders such as Opus/AAC overshoot it. The render chain
+adds `alimiter` two decibels below the target, so verified output peaks land
+around `-3 dBTP` on real 5.1-to-stereo material (S05E02: `-16.12 LUFS`,
+`-3.18 dBTP`).
 
 ### First-Class Custom `.vpy` Templates
 

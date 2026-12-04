@@ -176,3 +176,121 @@ def test_same_frame_count_with_changed_timestamps_is_rejected(real_media: Path) 
     )
     with pytest.raises(ReplacementValidationError, match="timestamp coverage"):
         validate_replacement_media(real_media, retimed, duration_seconds=6)
+
+
+def test_audio_only_replacement_compares_decoded_audio_coverage(tmp_path: Path) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required for real-media regression")
+    source = tmp_path / "source.flac"
+    normalized = tmp_path / "normalized.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:a",
+            "flac",
+            str(source),
+        ],
+        check=True,
+        timeout=60,
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(source),
+            "-af",
+            "loudnorm=I=-16:TP=-2.0:LRA=11",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "160k",
+            str(normalized),
+        ],
+        check=True,
+        timeout=60,
+    )
+
+    evidence = validate_replacement_media(
+        source,
+        normalized,
+        duration_seconds=6,
+        source_audio_index=0,
+        expect_video=False,
+    )
+
+    assert evidence["decoded_video_frames"] is None
+    assert evidence["video_coverage"] is None
+    assert evidence["audio_coverage"] is not None
+
+
+def test_audio_only_replacement_rejects_a_truncated_audio_stream(tmp_path: Path) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required for real-media regression")
+    source = tmp_path / "source.mkv"
+    shortened = tmp_path / "shortened.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:a",
+            "libopus",
+            str(source),
+        ],
+        check=True,
+        timeout=60,
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(source),
+            "-t",
+            "3",
+            "-c:a",
+            "libopus",
+            str(shortened),
+        ],
+        check=True,
+        timeout=60,
+    )
+
+    with pytest.raises(ReplacementValidationError, match="audio"):
+        validate_replacement_media(
+            source,
+            shortened,
+            duration_seconds=6,
+            source_audio_index=0,
+            expect_video=False,
+        )
+
+
+def test_audio_only_replacement_requires_the_selected_audio_stream(tmp_path: Path) -> None:
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"media")
+
+    with pytest.raises(ReplacementValidationError, match="Audio-only"):
+        validate_replacement_media(
+            source,
+            source,
+            duration_seconds=6,
+            expect_video=False,
+        )
