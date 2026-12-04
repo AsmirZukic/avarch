@@ -45,15 +45,21 @@ def validation_report_path_for_plan_artifact(path: Path | str | None) -> Path | 
 def write_plan_artifacts(
     *,
     plan: TranscodePlan,
-    vapoursynth_script: str,
+    vapoursynth_script: str | None,
     user_filter: ResolvedVapourSynthFilter | None = None,
     template: ResolvedVapourSynthTemplate | None = None,
 ) -> PlanArtifactPaths:
-    if plan.vapoursynth.mode == "custom_template" and template is None:
-        raise PlanningError("custom template plans must snapshot the resolved template")
-    if plan.vapoursynth.mode != "custom_template" and template is not None:
-        raise PlanningError("template snapshot was provided for a non-template plan")
-    validate_script_syntax(vapoursynth_script)
+    if plan.encoding_backend == "audio":
+        if vapoursynth_script is not None or user_filter is not None or template is not None:
+            raise PlanningError("Audio plans do not accept VapourSynth artifacts")
+    else:
+        if vapoursynth_script is None:
+            raise PlanningError("Video plans require a generated VapourSynth script")
+        if plan.vapoursynth.mode == "custom_template" and template is None:
+            raise PlanningError("custom template plans must snapshot the resolved template")
+        if plan.vapoursynth.mode != "custom_template" and template is not None:
+            raise PlanningError("template snapshot was provided for a non-template plan")
+        validate_script_syntax(vapoursynth_script)
     paths = plan.artifacts
     artifact_dir = paths.artifact_dir
     parent = artifact_dir.parent
@@ -95,17 +101,23 @@ def write_plan_artifacts(
 def _artifact_payloads(
     plan: TranscodePlan,
     *,
-    vapoursynth_script: str,
+    vapoursynth_script: str | None,
     user_filter: ResolvedVapourSynthFilter | None = None,
     template: ResolvedVapourSynthTemplate | None = None,
 ) -> dict[str, str]:
     payloads = {
         "plan.json": canonical_json(plan) + "\n",
-        plan.artifacts.vapoursynth_script.name: vapoursynth_script,
         "validation-policy.json": canonical_json(plan.validation) + "\n",
-        "vpy/environment-lock.toml": _environment_lock_payload(plan),
-        "vpy/snapshot.json": _vpy_snapshot_payload(plan),
     }
+    if plan.encoding_backend == "audio":
+        payloads[plan.artifacts.audio_command_json.name] = canonical_json(plan.audio_render) + "\n"
+        return payloads
+    script_path = plan.artifacts.vapoursynth_script
+    if vapoursynth_script is None or script_path is None:
+        raise PlanningError("Video plans require a generated VapourSynth script")
+    payloads[script_path.name] = vapoursynth_script
+    payloads["vpy/environment-lock.toml"] = _environment_lock_payload(plan)
+    payloads["vpy/snapshot.json"] = _vpy_snapshot_payload(plan)
     if plan.encoding_backend == "av1an":
         payloads[plan.artifacts.av1an_command_json.name] = canonical_json(plan.av1an) + "\n"
     else:

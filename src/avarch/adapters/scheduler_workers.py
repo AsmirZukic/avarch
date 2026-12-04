@@ -11,6 +11,10 @@ from typing import Any
 from sqlalchemy import Engine
 from sqlmodel import Session
 
+from avarch.adapters.audio import (
+    build_audio_render_command,
+    build_loudnorm_measure_command,
+)
 from avarch.adapters.execution import (
     build_av1an_command,
     build_nvenc_ffmpeg_command,
@@ -26,6 +30,7 @@ from avarch.adapters.job_preparation import (
     StaleJobSourceError,
     config_data_dir,
     load_job_plan,
+    profile_requires_scene_detect,
     require_id,
     require_profile,
     scheduler_error,
@@ -355,12 +360,14 @@ async def execute_plan_job(
                 resolved_template=resolved_template,
                 resolved_filter=resolved_filter,
             )
-        vapoursynth_script = generate_vapoursynth_script(
-            plan,
-            template=resolved_template,
-            user_filter=resolved_filter,
-        )
-        validate_script_syntax(vapoursynth_script)
+        vapoursynth_script: str | None = None
+        if plan.encoding_backend != "audio":
+            vapoursynth_script = generate_vapoursynth_script(
+                plan,
+                template=resolved_template,
+                user_filter=resolved_filter,
+            )
+            validate_script_syntax(vapoursynth_script)
         write_plan_artifacts(
             plan=plan,
             vapoursynth_script=vapoursynth_script,
@@ -427,7 +434,11 @@ async def execute_plan_job(
             session,
             job_id=job_id,
             attempt_id=attempt_id,
-            next_stage=JobStage.SCENE_DETECT,
+            next_stage=(
+                JobStage.ENCODE
+                if plan.encoding_backend == "audio"
+                else JobStage.SCENE_DETECT
+            ),
             now=_utc_now(),
         )
 
@@ -443,7 +454,11 @@ async def execute_encode_job(
     now = _utc_now()
     with Session(engine) as session, session.begin():
         job = require_job(session, job_id)
-        scene_completed = _restore_missing_scene_detect_stage(session, job=job)
+        scene_completed = (
+            _restore_missing_scene_detect_stage(session, job=job)
+            if profile_requires_scene_detect(config, job)
+            else True
+        )
         initial_stage = JobStage(job.stage)
         media_file = source_media_file(session, job.media_file_id)
         attempt = claim_job_stage(session, job_id=job_id, runner_id=runner_id, now=now)
@@ -471,15 +486,33 @@ async def execute_encode_job(
                 now=_utc_now(),
             )
             return
-        command_details: dict[str, object] = {
-            "backend": plan.encoding_backend,
-            "mux_spec": {
+        command_details: dict[str, object] = {"backend": plan.encoding_backend}
+        if plan.encoding_backend == "audio":
+            command_details["audio_render_spec"] = canonical_json(plan.audio_render)
+            if (
+                plan.audio_render.audio_action == "normalize"
+                and plan.audio_render.normalize_mode == "two-pass"
+            ):
+                command_details["audio_measure_argv"] = build_loudnorm_measure_command(
+                    plan.audio_render
+                )
+            else:
+                command_details["audio_render_argv"] = build_audio_render_command(
+                    plan.audio_render,
+                    str(plan.output_path),
+                )
+            attempt.stdout_log = str(plan.runtime.mux_stdout_log)
+            attempt.stderr_log = str(plan.runtime.mux_stderr_log)
+            attempt.temp_dir = str(plan.audio_render.working_directory)
+        else:
+            command_details["mux_spec"] = {
                 "video_input_path": str(plan.mux.video_input_path),
                 "source_input_path": str(plan.mux.source_input_path),
                 "output_path": str(plan.mux.output_path),
-            },
-        }
-        if plan.encoding_backend == "av1an":
+            }
+        if plan.encoding_backend == "audio":
+            pass
+        elif plan.encoding_backend == "av1an":
             command_details.update(
                 {
                     "effective_resume": effective_resume,
@@ -519,7 +552,10 @@ async def execute_encode_job(
         else (persisted_progress_sink,)
     )
     scene_detect_sink: _SceneDetectStageProgressSink | None = None
-    if initial_stage in {JobStage.SCENE_DETECT, JobStage.ENCODE}:
+    if plan.encoding_backend != "audio" and initial_stage in {
+        JobStage.SCENE_DETECT,
+        JobStage.ENCODE,
+    }:
         scene_detect_sink = _SceneDetectStageProgressSink(
             engine=engine,
             job_id=job_id,
@@ -606,10 +642,14 @@ async def execute_encode_job(
                 "mux_stdout_log": str(plan.runtime.mux_stdout_log),
                 "mux_stderr_log": str(plan.runtime.mux_stderr_log),
                 "backend": plan.encoding_backend,
-                "stage_marker_path": str(
-                    plan.runtime.av1an_stage_marker
-                    if plan.encoding_backend == "av1an"
-                    else plan.runtime.nvenc_stage_marker
+                "stage_marker_path": (
+                    str(
+                        plan.runtime.av1an_stage_marker
+                        if plan.encoding_backend == "av1an"
+                        else plan.runtime.nvenc_stage_marker
+                    )
+                    if plan.encoding_backend != "audio"
+                    else None
                 ),
                 "encode_receipt_path": str(plan.runtime.encode_result),
                 "final_execution_status": status,
@@ -911,7 +951,7 @@ def _attach_probe_and_advance(
         profile_name=job.profile_name,
         profile_hash=identity.profile_hash,
         probe_hash=probe_result.probe_hash,
-        vapoursynth_identity_hash=identity.vapoursynth_identity_hash,
+        preprocessing_identity_hash=identity.preprocessing_identity_hash,
         execution_identity_hash=identity.execution_identity_hash,
     )
     if queue_key_conflicts_with_other_job(session, queue_key=queue_key, job_id=job.id):

@@ -284,7 +284,7 @@ def test_work_key_uses_promotion_policy_hash(tmp_path: Path) -> None:
         source_fs_fingerprint="source-fs",
         probe_hash="probe",
         profile_hash="profile",
-        vapoursynth_identity_hash="vpy",
+        preprocessing_identity_hash="vpy",
         execution_identity_hash="execution",
         promotion_policy_hash="one",
     )
@@ -293,7 +293,7 @@ def test_work_key_uses_promotion_policy_hash(tmp_path: Path) -> None:
         source_fs_fingerprint="source-fs",
         probe_hash="probe",
         profile_hash="profile",
-        vapoursynth_identity_hash="vpy",
+        preprocessing_identity_hash="vpy",
         execution_identity_hash="execution",
         promotion_policy_hash="two",
     )

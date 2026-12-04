@@ -471,6 +471,25 @@ def validate_video_streams(
             observed=len(observed.video_streams),
         )
     ]
+    if policy.expected_video_stream_count == 0:
+        checks.append(
+            ValidationCheck(
+                name="video_codec",
+                status=ValidationCheckStatus.SKIPPED,
+                required=False,
+                message="No output video stream is expected.",
+            )
+        )
+        checks.append(
+            ValidationCheck(
+                name="resolution",
+                status=ValidationCheckStatus.SKIPPED,
+                required=False,
+                message="No output video stream is expected.",
+            )
+        )
+        return checks
+
     stream = observed.video_streams[0] if observed.video_streams else None
     checks.append(
         _check(
@@ -481,19 +500,29 @@ def validate_video_streams(
             observed=stream.codec if stream is not None else None,
         )
     )
-    checks.append(
-        _check(
-            "resolution",
-            stream is not None
-            and stream.width == policy.expected_width
-            and stream.height == policy.expected_height,
-            expected={"width": policy.expected_width, "height": policy.expected_height},
-            observed={
-                "width": stream.width if stream is not None else None,
-                "height": stream.height if stream is not None else None,
-            },
+    if policy.expected_width is None or policy.expected_height is None:
+        checks.append(
+            ValidationCheck(
+                name="resolution",
+                status=ValidationCheckStatus.SKIPPED,
+                required=False,
+                message="No expected output resolution is configured.",
+            )
         )
-    )
+    else:
+        checks.append(
+            _check(
+                "resolution",
+                stream is not None
+                and stream.width == policy.expected_width
+                and stream.height == policy.expected_height,
+                expected={"width": policy.expected_width, "height": policy.expected_height},
+                observed={
+                    "width": stream.width if stream is not None else None,
+                    "height": stream.height if stream is not None else None,
+                },
+            )
+        )
     return checks
 
 
@@ -710,7 +739,7 @@ def build_decode_sample_command(
         "-i",
         str(output_path),
         "-map",
-        "0:v:0",
+        "0:v:0?",
         "-map",
         "0:a:0?",
         "-t",

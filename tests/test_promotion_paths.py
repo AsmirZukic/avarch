@@ -26,6 +26,14 @@ def test_multi_dot_filename_is_preserved() -> None:
     )
 
 
+def test_audio_plan_keep_original_suffix_marks_normalized_audio() -> None:
+    assert derive_keep_original_path(
+        Path("/media/Movie.mkv"),
+        container="mkv",
+        suffix=".avarch-audio",
+    ) == Path("/media/Movie.avarch-audio.mkv")
+
+
 def test_backup_suffix_is_appended_to_full_name() -> None:
     assert derive_backup_path(Path("/media/Movie.mkv")) == Path("/media/Movie.mkv.avarch-original")
 

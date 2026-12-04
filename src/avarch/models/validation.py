@@ -55,9 +55,9 @@ class ValidationPolicy(BaseModel):
     duration_tolerance_seconds: float = Field(ge=0)
 
     expected_video_stream_count: int = Field(default=1, ge=0)
-    expected_video_codec: Literal["av1"] = "av1"
-    expected_width: int = Field(gt=0)
-    expected_height: int = Field(gt=0)
+    expected_video_codec: str | None = "av1"
+    expected_width: int | None = Field(default=None, gt=0)
+    expected_height: int | None = Field(default=None, gt=0)
 
     expected_audio_stream_count: int = Field(default=1, ge=0)
     expected_audio_codec: str | None = None

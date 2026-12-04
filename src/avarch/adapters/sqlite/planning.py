@@ -144,7 +144,7 @@ def load_planning_context(
         normalized_probe = parse_normalized_probe_json(probe_result.normalized_json)
     except ProbeSummaryError as exc:
         raise PlanningError(str(exc)) from exc
-    if not normalized_probe.video_streams:
+    if not normalized_probe.video_streams and resolved_profile.profile.backend != "audio":
         raise PlanningError("The canonical probe contains no video stream.")
 
     return PlanningContext(

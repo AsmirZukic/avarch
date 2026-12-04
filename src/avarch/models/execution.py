@@ -162,5 +162,9 @@ class MuxStageError(ExecutionError):
     pass
 
 
+class AudioStageError(ExecutionError):
+    pass
+
+
 class ExecutionInterruptedError(ExecutionError):
     pass

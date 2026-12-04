@@ -2400,6 +2400,9 @@ def _echo_plan_summary(
     typer.echo(f"Output:       {typed_plan.output_path}")
     typer.echo(f"Artifact dir: {typed_plan.artifacts.artifact_dir}")
     typer.echo("")
+    if typed_plan.encoding_backend == "audio":
+        _echo_audio_plan_summary(typed_plan, subtitles=subtitles)
+        return
     typer.echo("Video:")
     typer.echo(f"  stream:     {typed_plan.video.source_stream_index}")
     typer.echo(
@@ -2447,6 +2450,42 @@ def _echo_plan_summary(
         "  runtime:    "
         f"{'PASS' if runtime_checked else 'not checked' if not check_requested else 'FAIL'}"
     )
+    typer.echo("")
+    typer.echo("Dry run only. No encoding was started.")
+
+
+def _echo_audio_plan_summary(plan: TranscodePlan, *, subtitles: str) -> None:
+    render = plan.audio_render
+    typer.echo("Video: stream-copied, no re-encode")
+    if render.video_stream_index is None:
+        typer.echo("  streams:    none (audio-only source)")
+    else:
+        typer.echo(f"  stream:     {render.video_stream_index}")
+    typer.echo("")
+    if plan.audio is None:
+        typer.echo("Audio: none")
+    else:
+        typer.echo(
+            "Audio: "
+            f"[{plan.audio.source_stream_index}] "
+            f"{display_optional(plan.audio.source_codec)} "
+            f"{display_optional(plan.audio.source_language)} -> "
+            f"{render.audio_action}"
+            + (
+                f" {render.audio_codec} {render.audio_bitrate}"
+                if render.audio_codec is not None
+                else " (stream copy)"
+            )
+        )
+        if render.loudness is not None:
+            typer.echo(
+                "  loudness:   "
+                f"I={render.loudness.i:g} TP={render.loudness.tp:g} "
+                f"LRA={render.loudness.lra:g} ({render.normalize_mode})"
+            )
+    typer.echo(f"Subtitles: {subtitles}")
+    typer.echo("")
+    typer.echo(f"Backend: {plan.encoding_backend}")
     typer.echo("")
     typer.echo("Dry run only. No encoding was started.")
 
@@ -2608,6 +2647,9 @@ def vpy_check(
 
     try:
         resolved_profile = resolve_profile(app_config, profile)
+        if resolved_profile.profile.backend == "audio":
+            typer.echo(f"Profile {profile} does not use VapourSynth.")
+            raise typer.Exit(1)
         validate_vapoursynth_profile_scripts(
             resolved_profile.profile,
             workspace=workspace,

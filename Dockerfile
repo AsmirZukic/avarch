@@ -212,6 +212,7 @@ RUN set -eu; \
     avarch --version; \
     ffmpeg -version >/dev/null; \
     ffmpeg -hide_banner -h encoder=av1_nvenc >/dev/null; \
+    ffmpeg -hide_banner -filters 2>/dev/null | grep -qw loudnorm; \
     ffprobe -version >/dev/null; \
     vspipe --version >/dev/null; \
     SvtAv1EncApp --version >/dev/null; \

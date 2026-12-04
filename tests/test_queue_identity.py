@@ -37,10 +37,10 @@ def test_queue_key_changes_with_probe_hash(tmp_path: Path) -> None:
     assert _queue_key(tmp_path, probe_hash="one") != _queue_key(tmp_path, probe_hash="two")
 
 
-def test_queue_key_changes_with_vapoursynth_identity(tmp_path: Path) -> None:
-    assert _queue_key(tmp_path, vapoursynth_identity_hash="one") != _queue_key(
+def test_queue_key_changes_with_preprocessing_identity(tmp_path: Path) -> None:
+    assert _queue_key(tmp_path, preprocessing_identity_hash="one") != _queue_key(
         tmp_path,
-        vapoursynth_identity_hash="two",
+        preprocessing_identity_hash="two",
     )
 
 
@@ -104,7 +104,7 @@ def _queue_key(
     source_fs_fingerprint: str = "fingerprint",
     profile_hash: str = "profile-hash",
     probe_hash: str | None = "probe-hash",
-    vapoursynth_identity_hash: str = "vapoursynth-hash",
+    preprocessing_identity_hash: str = "preprocessing-hash",
     execution_identity_hash: str = "execution-hash",
 ) -> str:
     return build_queue_key(
@@ -113,6 +113,6 @@ def _queue_key(
         profile_name="av1_1080p_sdr",
         profile_hash=profile_hash,
         probe_hash=probe_hash,
-        vapoursynth_identity_hash=vapoursynth_identity_hash,
+        preprocessing_identity_hash=preprocessing_identity_hash,
         execution_identity_hash=execution_identity_hash,
     )

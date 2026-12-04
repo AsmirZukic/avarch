@@ -221,6 +221,7 @@ def validate_promotion_preflight(
             final_path = derive_keep_original_path(
                 source_path,
                 container=plan.execution_identity.final_container,
+                suffix=plan.promotion.keep_original_name_suffix,
             )
         except PromotionPathConflictError as exc:
             raise PromotionConflictError(str(exc)) from exc
@@ -844,7 +845,10 @@ def _cleanup_after_success(engine: Engine, promotion_id: int, plan: TranscodePla
             )
         except PromotionError as exc:
             errors.append(f"staging cleanup failed: {exc}")
-    for path in (plan.output_path, plan.video_output_path):
+    work_paths = [plan.output_path]
+    if plan.encoding_backend != "audio":
+        work_paths.append(plan.video_output_path)
+    for path in work_paths:
         try:
             _delete_known_work_path(path, work_dir=plan.temp_dir)
         except Exception as exc:

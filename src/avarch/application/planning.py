@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from avarch.application.resources import auto_av1an_worker_count
 from avarch.application.vapoursynth_identity import (
@@ -39,10 +39,13 @@ from avarch.domain.profiles import (
     evaluate_profile_match,
 )
 from avarch.models.plan import (
+    AUDIO_RENDER_CONTRACT_VERSION,
     AV1AN_COMMAND_CONTRACT_VERSION,
     FFMPEG_MUX_CONTRACT_VERSION,
     NVENC_COMMAND_CONTRACT_VERSION,
+    AudioLoudnessTargets,
     AudioPlan,
+    AudioRenderSpec,
     Av1anCommandSpec,
     ExecutionIdentity,
     ExecutionRuntimePaths,
@@ -58,13 +61,13 @@ from avarch.models.plan import (
     VideoPlan,
 )
 from avarch.models.probe import NormalizedProbe, SubtitleStream, VideoStream
-from avarch.models.promotion import PromotionPolicy
+from avarch.models.promotion import PromotionMode, PromotionPolicy
 from avarch.models.validation import (
     DecodeSamplePolicy,
     ExpectedSubtitlePolicy,
     ValidationPolicy,
 )
-from avarch.profiles.models import EncodingProfile
+from avarch.profiles.models import EncodingProfile, ProfileVideoSettings
 from avarch.serialization import canonical_json
 
 
@@ -218,6 +221,9 @@ def build_profile_hash(
     profile_payload = effective_profile.model_dump(mode="json")
     if effective_profile.backend == "av1an":
         profile_payload.pop("nvenc", None)
+    elif effective_profile.backend == "audio":
+        profile_payload.pop("av1an", None)
+        profile_payload.pop("nvenc", None)
     if isinstance(profile_payload.get("vapoursynth"), dict):
         profile_payload["vapoursynth"].pop("script", None)
         profile_payload["vapoursynth"].pop("template", None)
@@ -235,7 +241,7 @@ def build_work_key(
     source_fs_fingerprint: str,
     probe_hash: str,
     profile_hash: str,
-    vapoursynth_identity_hash: str,
+    preprocessing_identity_hash: str,
     execution_identity_hash: str,
     promotion_policy_hash: str,
 ) -> str:
@@ -245,7 +251,7 @@ def build_work_key(
             "source_fs_fingerprint": source_fs_fingerprint,
             "probe_hash": probe_hash,
             "profile_hash": profile_hash,
-            "vapoursynth_identity_hash": vapoursynth_identity_hash,
+            "preprocessing_identity_hash": preprocessing_identity_hash,
             "execution_identity_hash": execution_identity_hash,
             "promotion_policy_hash": promotion_policy_hash,
         }
@@ -324,6 +330,15 @@ def build_execution_identity(
             final_container="mkv",
             identity_hash="",
         )
+    elif backend == "audio":
+        identity = ExecutionIdentity(
+            backend="audio",
+            audio_render_contract_version=AUDIO_RENDER_CONTRACT_VERSION,
+            ffmpeg_mux_contract_version=FFMPEG_MUX_CONTRACT_VERSION,
+            video_container="mkv",
+            final_container="mkv",
+            identity_hash="",
+        )
     else:
         raise PlanningError(f"Unsupported encoding backend: {backend}")
     return identity.model_copy(update={"identity_hash": build_execution_identity_hash(identity)})
@@ -333,7 +348,15 @@ def build_execution_identity_hash(identity: ExecutionIdentity) -> str:
     payload = identity.model_dump(mode="json")
     payload.pop("identity_hash", None)
     command_policy: dict[str, Any]
-    if identity.backend == "ffmpeg_nvenc":
+    if identity.backend == "audio":
+        command_policy = {
+            "pipeline": "single-ffmpeg-remux",
+            "copy_video": True,
+            "normalization": "loudnorm",
+            "overwrite_policy": "never-overwrite",
+            "atomic_final_placement": True,
+        }
+    elif identity.backend == "ffmpeg_nvenc":
         command_policy = {
             "pipeline": "vspipe-y4m-to-ffmpeg-stdin",
             "pixel_format": "p010le",
@@ -357,14 +380,15 @@ def build_execution_identity_hash(identity: ExecutionIdentity) -> str:
             "av1an_overwrite_policy": "never-overwrite",
             "av1an_temporary_state_retention": "keep",
         }
-    command_policy["ffmpeg_mux_policy"] = {
-        "copy_video": True,
-        "copy_selected_subtitles": True,
-        "copy_chapters": True,
-        "copy_global_metadata": True,
-        "overwrite_policy": "never",
-        "atomic_final_placement": True,
-    }
+    if identity.backend != "audio":
+        command_policy["ffmpeg_mux_policy"] = {
+            "copy_video": True,
+            "copy_selected_subtitles": True,
+            "copy_chapters": True,
+            "copy_global_metadata": True,
+            "overwrite_policy": "never",
+            "atomic_final_placement": True,
+        }
     payload["command_policy"] = command_policy
     data = f"{EXECUTION_IDENTITY_HASH_CONTRACT}\0".encode() + canonical_json(payload).encode(
         "utf-8"
@@ -428,6 +452,11 @@ def match_profile(
     profile: EncodingProfile,
     probe: NormalizedProbe,
 ) -> ProfileMatchResult:
+    if profile.backend == "audio":
+        if not probe.audio_streams:
+            return ProfileMatchResult(False, ("no audio stream",))
+        return ProfileMatchResult(True, ())
+
     if not probe.video_streams:
         primary_video_codec = None
     else:
@@ -443,10 +472,18 @@ def match_profile(
     )
 
 
+def _required_video_settings(profile: EncodingProfile) -> ProfileVideoSettings:
+    settings = profile.video
+    if settings is None:
+        raise PlanningError(f"Profile backend {profile.backend} requires [video] settings.")
+    return settings
+
+
 def select_video(
     probe: NormalizedProbe,
     profile: EncodingProfile,
 ) -> VideoPlan:
+    video_settings = _required_video_settings(profile)
     if not probe.video_streams:
         raise PlanningError("The canonical probe contains no video stream.")
 
@@ -459,7 +496,7 @@ def select_video(
     dimensions = calculate_target_dimensions(
         source_width=stream.width,
         source_height=stream.height,
-        max_width=profile.video.max_width,
+        max_width=video_settings.max_width,
     )
 
     return VideoPlan(
@@ -473,12 +510,12 @@ def select_video(
         source_color_primaries=stream.color_primaries,
         source_color_space=stream.color_space,
         source_hdr_metadata_present=stream.hdr_metadata_present,
-        max_width=profile.video.max_width,
+        max_width=video_settings.max_width,
         target_width=dimensions.width,
         target_height=dimensions.height,
         resize_required=dimensions.resize_required,
-        hdr_to_sdr=profile.video.hdr_to_sdr,
-        source=profile.video.source,
+        hdr_to_sdr=video_settings.hdr_to_sdr,
+        source=video_settings.source,
     )
 
 
@@ -538,6 +575,18 @@ def select_audio(
     )
 
 
+def select_audio_for_copy(
+    probe: NormalizedProbe,
+    profile: EncodingProfile,
+) -> AudioPlan:
+    audio = select_audio(probe, profile)
+    if audio is None:
+        raise PlanningError("Audio profiles require at least one audio stream.")
+    if audio.source_codec is None or not audio.source_codec.strip():
+        raise PlanningError("Selected audio stream has no codec name.")
+    return audio
+
+
 def select_subtitles(
     probe: NormalizedProbe,
     profile: EncodingProfile,
@@ -559,7 +608,7 @@ def build_validation_policy(
     *,
     probe: NormalizedProbe,
     profile: EncodingProfile,
-    video: VideoPlan,
+    video: VideoPlan | None,
     audio: AudioPlan | None,
     subtitles: SubtitlePlan,
     source_size_bytes: int,
@@ -569,11 +618,31 @@ def build_validation_policy(
     accepted_containers = ACCEPTED_CONTAINER_NAMES.get(profile.container)
     if accepted_containers is None:
         raise PlanningError(f"Unsupported output container for validation: {profile.container}")
+
+    if profile.backend == "audio":
+        source_video = _primary_video(probe.video_streams) if probe.video_streams else None
+        expected_video_stream_count = 1 if source_video is not None else 0
+        expected_video_codec = source_video.codec if source_video is not None else None
+        expected_width = source_video.width if source_video is not None else None
+        expected_height = source_video.height if source_video is not None else None
+    else:
+        if video is None:
+            raise PlanningError("Video plans require a video plan for validation.")
+        expected_video_stream_count = 1
+        expected_video_codec = "av1"
+        expected_width = video.target_width
+        expected_height = video.target_height
+
     expected_audio_codec = None
-    if audio is not None:
+    expected_audio_channels = None
+    if audio is not None and profile.backend == "audio" and audio.target_codec == "copy":
+        expected_audio_codec = audio.source_codec
+        expected_audio_channels = audio.target_channels or audio.source_channels
+    elif audio is not None:
         expected_audio_codec = EXPECTED_AUDIO_CODEC_NAMES.get(audio.target_codec)
         if expected_audio_codec is None:
             raise PlanningError(f"Unsupported audio encoder for validation: {audio.target_codec}")
+        expected_audio_channels = audio.target_channels or audio.source_channels
 
     policy = ValidationPolicy(
         policy_hash="",
@@ -581,13 +650,13 @@ def build_validation_policy(
         source_duration_seconds=probe.duration_seconds,
         source_size_bytes=source_size_bytes,
         duration_tolerance_seconds=profile.validation.duration_tolerance_seconds,
-        expected_video_stream_count=1,
-        expected_video_codec="av1",
-        expected_width=video.target_width,
-        expected_height=video.target_height,
+        expected_video_stream_count=expected_video_stream_count,
+        expected_video_codec=expected_video_codec,
+        expected_width=expected_width,
+        expected_height=expected_height,
         expected_audio_stream_count=1 if audio is not None else 0,
         expected_audio_codec=expected_audio_codec,
-        expected_audio_channels=audio.target_channels if audio is not None else None,
+        expected_audio_channels=expected_audio_channels,
         expected_audio_language=audio.source_language if audio is not None else None,
         expected_subtitles=[
             ExpectedSubtitlePolicy(
@@ -634,37 +703,48 @@ def build_plan(
     if media_file_id is None:
         raise PlanningError("Media file must be persisted before planning.")
 
-    profile_template = _profile_template_path(profile)
-    if profile.vapoursynth.mode == "custom_filter" and resolved_filter is None:
-        resolved_filter = resolve_vapoursynth_filter(profile)
-    if profile.vapoursynth.mode != "custom_filter" and resolved_filter is not None:
-        raise PlanningError("Resolved filter was provided for a profile without a custom filter.")
-    if profile.vapoursynth.mode == "custom_filter" and resolved_template is not None:
-        raise PlanningError("custom_filter VapourSynth mode does not use a template.")
-    if profile_template is None and resolved_template is not None:
-        raise PlanningError("Resolved template was provided for a profile without a template.")
-    if profile_template is not None and resolved_template is None:
-        raise PlanningError("Profile requires a resolved VapourSynth template.")
-    if (
-        profile_template is not None
-        and resolved_template is not None
-        and profile_template != resolved_template.path
-    ):
-        raise PlanningError("Resolved template path does not match the selected profile.")
+    mode: VapourSynthMode = "generated"
+    template_hash: str | None = None
+    script_hash: str | None = None
+    vapoursynth_identity_hash = ""
+    if profile.backend == "audio":
+        if resolved_template is not None or resolved_filter is not None:
+            raise PlanningError("Audio profiles do not use VapourSynth templates or filters.")
+    else:
+        profile_template = _profile_template_path(profile)
+        if profile.vapoursynth.mode == "custom_filter" and resolved_filter is None:
+            resolved_filter = resolve_vapoursynth_filter(profile)
+        if profile.vapoursynth.mode != "custom_filter" and resolved_filter is not None:
+            raise PlanningError(
+                "Resolved filter was provided for a profile without a custom filter."
+            )
+        if profile.vapoursynth.mode == "custom_filter" and resolved_template is not None:
+            raise PlanningError("custom_filter VapourSynth mode does not use a template.")
+        if profile_template is None and resolved_template is not None:
+            raise PlanningError("Resolved template was provided for a profile without a template.")
+        if profile_template is not None and resolved_template is None:
+            raise PlanningError("Profile requires a resolved VapourSynth template.")
+        if (
+            profile_template is not None
+            and resolved_template is not None
+            and profile_template != resolved_template.path
+        ):
+            raise PlanningError("Resolved template path does not match the selected profile.")
 
-    mode = _vapoursynth_mode(profile, resolved_template, resolved_filter)
-    template_hash = resolved_template.template_hash if resolved_template is not None else None
-    script_hash = resolved_filter.script_hash if resolved_filter is not None else None
-    vapoursynth_identity_hash = build_vapoursynth_identity_hash(
-        generator_version=generator_version,
-        mode=mode,
-        output_format="YUV420P10",
-        resize_filter="spline36",
-        template_hash=template_hash,
-        script_hash=script_hash,
-        filter_entrypoint=resolved_filter.entrypoint if resolved_filter is not None else None,
-        filter_api_version=resolved_filter.api_version if resolved_filter is not None else None,
-    )
+        mode = _vapoursynth_mode(profile, resolved_template, resolved_filter)
+        template_hash = resolved_template.template_hash if resolved_template is not None else None
+        script_hash = resolved_filter.script_hash if resolved_filter is not None else None
+        vapoursynth_identity_hash = build_vapoursynth_identity_hash(
+            generator_version=generator_version,
+            mode=mode,
+            output_format="YUV420P10",
+            resize_filter="spline36",
+            template_hash=template_hash,
+            script_hash=script_hash,
+            filter_entrypoint=resolved_filter.entrypoint if resolved_filter is not None else None,
+            filter_api_version=resolved_filter.api_version if resolved_filter is not None else None,
+        )
+
     profile_hash = build_profile_hash(
         profile,
         template_hash=template_hash,
@@ -673,7 +753,7 @@ def build_plan(
         available_memory_bytes=available_memory_bytes,
     )
     execution_identity = build_execution_identity(profile.backend)
-    promotion_policy = finalize_promotion_policy(PromotionPolicy(policy_hash=""))
+    promotion_policy = _build_promotion_policy(profile)
     input_path = _absolute_stored_media_path(
         context.media_file.path,
         relative_path_root=context.relative_path_root,
@@ -684,7 +764,7 @@ def build_plan(
         source_fs_fingerprint=source_fs_fingerprint,
         probe_hash=context.probe_result.probe_hash,
         profile_hash=profile_hash,
-        vapoursynth_identity_hash=vapoursynth_identity_hash,
+        preprocessing_identity_hash=vapoursynth_identity_hash,
         execution_identity_hash=execution_identity.identity_hash,
         promotion_policy_hash=promotion_policy.policy_hash,
     )
@@ -694,16 +774,39 @@ def build_plan(
         input_path=input_path,
         backend=profile.backend,
     )
+    subtitles = select_subtitles(context.normalized_probe, profile)
+    if profile.backend == "audio":
+        return finalize_plan_hash(
+            _build_audio_plan(
+                context=context,
+                profile=profile,
+                paths=paths,
+                profile_hash=profile_hash,
+                execution_identity=execution_identity,
+                promotion_policy=promotion_policy,
+                media_file_id=media_file_id,
+                input_path=input_path,
+                source_fs_fingerprint=source_fs_fingerprint,
+                audio=select_audio_for_copy(context.normalized_probe, profile),
+                subtitles=subtitles,
+                available_cpu_count=available_cpu_count,
+                available_memory_bytes=available_memory_bytes,
+            )
+        )
+
     video = select_video(context.normalized_probe, profile)
     audio = select_audio(context.normalized_probe, profile)
-    subtitles = select_subtitles(context.normalized_probe, profile)
     runtime_identity = runtime_identity or default_planning_runtime_identity()
     av1an_spec: Av1anCommandSpec | None = None
     nvenc_spec: NvencCommandSpec | None = None
     if profile.backend == "av1an":
-        encoder_args = add_sdr_color_encoder_args(parse_encoder_args(profile.av1an.video_args))
+        encoder_args = add_sdr_color_encoder_args(
+            parse_encoder_args(profile.av1an.video_args)
+        )
         av1an_spec = Av1anCommandSpec(
-            input_path=paths.artifacts.vapoursynth_script,
+            input_path=_required_artifact_path(
+                paths.artifacts.vapoursynth_script, "VapourSynth script"
+            ),
             video_output_path=paths.video_output_path,
             temp_dir=paths.av1an_temp_dir,
             working_directory=paths.work_dir,
@@ -716,27 +819,30 @@ def build_plan(
             ),
         )
     else:
+        nvenc_settings = profile.nvenc
         nvenc_tone_mapping = _build_nvenc_tone_mapping(profile=profile, video=video)
         nvenc_spec = NvencCommandSpec(
-            input_path=paths.artifacts.vapoursynth_script,
+            input_path=_required_artifact_path(
+                paths.artifacts.vapoursynth_script, "VapourSynth script"
+            ),
             video_output_path=paths.video_output_path,
             working_directory=paths.work_dir,
-            encoder=profile.nvenc.encoder,
-            preset=profile.nvenc.preset,
-            tune=profile.nvenc.tune,
-            cq=profile.nvenc.cq,
-            multipass=profile.nvenc.multipass,
-            lookahead=profile.nvenc.lookahead,
-            spatial_aq=profile.nvenc.spatial_aq,
-            temporal_aq=profile.nvenc.temporal_aq,
-            aq_strength=profile.nvenc.aq_strength,
-            gpu=profile.nvenc.gpu,
-            pixel_format=profile.nvenc.pixel_format,
+            encoder=nvenc_settings.encoder,
+            preset=nvenc_settings.preset,
+            tune=nvenc_settings.tune,
+            cq=nvenc_settings.cq,
+            multipass=nvenc_settings.multipass,
+            lookahead=nvenc_settings.lookahead,
+            spatial_aq=nvenc_settings.spatial_aq,
+            temporal_aq=nvenc_settings.temporal_aq,
+            aq_strength=nvenc_settings.aq_strength,
+            gpu=nvenc_settings.gpu,
+            pixel_format=nvenc_settings.pixel_format,
             tone_mapping=nvenc_tone_mapping,
         )
 
     plan = TranscodePlan(
-        schema_version=(5 if profile.backend == "av1an" else TRANSCODE_PLAN_SCHEMA_VERSION),
+        schema_version=5 if profile.backend == "av1an" else 6,
         plan_hash="",
         input_path=input_path,
         output_path=paths.output_path,
@@ -753,7 +859,9 @@ def build_plan(
         vapoursynth=VapourSynthPlan(
             generator_version=generator_version,
             mode=mode,
-            script_path=paths.artifacts.vapoursynth_script,
+            script_path=_required_artifact_path(
+                paths.artifacts.vapoursynth_script, "VapourSynth script"
+            ),
             source_path=input_path,
             source_stream_index=video.source_stream_index,
             index_cache_dir=paths.index_cache_dir,
@@ -842,6 +950,114 @@ def build_plan(
     return finalize_plan_hash(plan)
 
 
+def _required_artifact_path(value: Path | None, label: str) -> Path:
+    if value is None:
+        raise PlanningError(f"Plan artifact is missing its {label} path.")
+    return value
+
+
+def _build_promotion_policy(profile: EncodingProfile) -> PromotionPolicy:
+    if profile.backend == "audio":
+        return finalize_promotion_policy(
+            PromotionPolicy(
+                policy_hash="",
+                allowed_modes=(PromotionMode.KEEP_ORIGINAL.value,),
+                keep_original_name_suffix=".avarch-audio",
+            )
+        )
+    return finalize_promotion_policy(PromotionPolicy(policy_hash=""))
+
+
+def _build_audio_plan(
+    *,
+    context: PlanningContext,
+    profile: EncodingProfile,
+    paths: DerivedPlanPaths,
+    profile_hash: str,
+    execution_identity: ExecutionIdentity,
+    promotion_policy: PromotionPolicy,
+    media_file_id: int,
+    input_path: Path,
+    source_fs_fingerprint: str,
+    audio: AudioPlan,
+    subtitles: SubtitlePlan,
+    available_cpu_count: int | None,
+    available_memory_bytes: int | None,
+) -> TranscodePlan:
+    del available_cpu_count, available_memory_bytes
+    probe = context.normalized_probe
+    source_video = _primary_video(probe.video_streams) if probe.video_streams else None
+    audio_settings = profile.audio
+    action: Literal["normalize", "transcode", "copy"]
+    if audio_settings.copies_source:
+        action = "copy"
+    elif audio_settings.normalize:
+        action = "normalize"
+    else:
+        action = "transcode"
+    loudness = None
+    if action == "normalize":
+        loudness = AudioLoudnessTargets(
+            i=audio_settings.loudness.i,
+            tp=audio_settings.loudness.tp,
+            lra=audio_settings.loudness.lra,
+        )
+
+    render = AudioRenderSpec(
+        input_path=input_path,
+        output_path=paths.output_path,
+        working_directory=paths.work_dir,
+        video_stream_index=source_video.index if source_video is not None else None,
+        audio_stream_index=audio.source_stream_index,
+        subtitle_stream_indexes=[stream.source_stream_index for stream in subtitles.streams],
+        audio_action=action,
+        normalize_mode=audio_settings.loudness.mode,
+        audio_codec=audio_settings.codec if action != "copy" else None,
+        audio_bitrate=audio_settings.bitrate if action != "copy" else None,
+        audio_channels=audio_settings.channels if action != "copy" else None,
+        loudness=loudness,
+    )
+    plan = TranscodePlan(
+        schema_version=TRANSCODE_PLAN_SCHEMA_VERSION,
+        plan_hash="",
+        input_path=input_path,
+        output_path=paths.output_path,
+        temp_dir=paths.work_dir,
+        media_file_id=media_file_id,
+        source_fs_fingerprint=source_fs_fingerprint,
+        profile_name=context.profile_name,
+        profile_hash=profile_hash,
+        probe_hash=context.probe_result.probe_hash,
+        audio=audio,
+        subtitles=subtitles,
+        execution_identity=execution_identity,
+        backend="audio",
+        audio_render=render,
+        runtime=ExecutionRuntimePaths(
+            runtime_dir=paths.runtime_dir,
+            mux_stdout_log=paths.runtime_dir / "audio-render.stdout.log",
+            mux_stderr_log=paths.runtime_dir / "audio-render.stderr.log",
+            audio_measure_stdout_log=paths.runtime_dir / "audio-measure.stdout.log",
+            audio_measure_stderr_log=paths.runtime_dir / "audio-measure.stderr.log",
+            encode_result=paths.runtime_dir / "encode-result.json",
+            validation_report=paths.runtime_dir / "validation-report.json",
+            validation_decode_stdout_log=paths.runtime_dir / "validation.decode.stdout.log",
+            validation_decode_stderr_log=paths.runtime_dir / "validation.decode.stderr.log",
+        ),
+        validation=build_validation_policy(
+            probe=probe,
+            profile=profile,
+            video=None,
+            audio=audio,
+            subtitles=subtitles,
+            source_size_bytes=context.media_file.size_bytes,
+        ),
+        promotion=promotion_policy,
+        artifacts=paths.artifacts,
+    )
+    return plan
+
+
 def _build_nvenc_tone_mapping(
     *,
     profile: EncodingProfile,
@@ -919,15 +1135,24 @@ def build_plan_paths(
     artifact_dir = data_dir / "plans" / work_key
     work_dir = data_dir / "work" / work_key
     stem = input_path.stem
-    output_path = work_dir / f"{stem}.av1.mkv"
+    output_path = work_dir / (
+        f"{stem}.avarch-audio.mkv" if backend == "audio" else f"{stem}.av1.mkv"
+    )
     video_output_path = work_dir / "video-only.mkv"
     av1an_temp_dir = work_dir / "av1an"
     runtime_dir = work_dir / "runtime"
     if output_path.resolve() == input_path.resolve():
         raise PlanningError("Planned output path would overwrite the input path.")
 
-    return DerivedPlanPaths(
-        artifacts=PlanArtifactPaths(
+    if backend == "audio":
+        artifact_paths = PlanArtifactPaths(
+            artifact_dir=artifact_dir,
+            plan_json=artifact_dir / "plan.json",
+            audio_command_json=artifact_dir / "audio.command.json",
+            validation_policy_json=artifact_dir / "validation-policy.json",
+        )
+    else:
+        artifact_paths = PlanArtifactPaths(
             artifact_dir=artifact_dir,
             plan_json=artifact_dir / "plan.json",
             vapoursynth_script=artifact_dir / f"{stem}.vpy",
@@ -937,7 +1162,10 @@ def build_plan_paths(
                 else {"nvenc_command_json": artifact_dir / "nvenc.command.json"}
             ),
             validation_policy_json=artifact_dir / "validation-policy.json",
-        ),
+        )
+
+    return DerivedPlanPaths(
+        artifacts=artifact_paths,
         work_dir=work_dir,
         output_path=output_path,
         video_output_path=video_output_path,

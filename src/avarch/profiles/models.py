@@ -75,13 +75,24 @@ class ProfileNvencSettings(BaseModel):
     tone_mapping_scene_threshold: float = Field(default=0.2, ge=0)
 
 
+class ProfileLoudnessSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    i: float = Field(default=-16.0, ge=-70.0, le=-5.0)
+    tp: float = Field(default=-1.5, ge=-9.0, le=0.0)
+    lra: float = Field(default=11.0, ge=1.0, le=50.0)
+    mode: Literal["two-pass", "single-pass"] = "two-pass"
+
+
 class ProfileAudioSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     codec: str
-    bitrate: str
-    channels: int = Field(gt=0)
-    languages: list[str]
+    bitrate: str | None = None
+    channels: int | None = Field(default=None, gt=0)
+    languages: list[str] = Field(default_factory=list)
+    normalize: bool = False
+    loudness: ProfileLoudnessSettings = Field(default_factory=ProfileLoudnessSettings)
 
     @field_validator("codec", mode="before")
     @classmethod
@@ -93,11 +104,15 @@ class ProfileAudioSettings(BaseModel):
     def normalize_languages(cls, value: object) -> list[str]:
         return _dedupe_preserving_order(_normalized_text_list(value))
 
+    @property
+    def copies_source(self) -> bool:
+        return self.codec == "copy"
+
 
 class ProfileSubtitleSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    languages: list[str]
+    languages: list[str] = Field(default_factory=list)
     keep_forced: bool = True
 
     @field_validator("languages", mode="before")
@@ -124,7 +139,7 @@ class ProfilePromotionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     require_smaller: bool = True
-    minimum_savings_percent: float = Field(default=5.0, ge=0, lt=100)
+    minimum_savings_percent: float | None = Field(default=None, ge=0, lt=100)
     delete_rejected_output: bool = True
 
 
@@ -160,15 +175,15 @@ class ProfileVapourSynthSettings(BaseModel):
 class EncodingProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    backend: Literal["av1an", "ffmpeg_nvenc"]
+    backend: Literal["av1an", "ffmpeg_nvenc", "audio"]
     container: Literal["mkv"]
     vapoursynth: ProfileVapourSynthSettings = Field(default_factory=ProfileVapourSynthSettings)
-    match: ProfileMatchSettings
-    video: ProfileVideoSettings
+    match: ProfileMatchSettings = Field(default_factory=ProfileMatchSettings)
+    video: ProfileVideoSettings | None = None
     av1an: ProfileAv1anSettings = cast(ProfileAv1anSettings, None)
     nvenc: ProfileNvencSettings = cast(ProfileNvencSettings, None)
     audio: ProfileAudioSettings
-    subtitles: ProfileSubtitleSettings
+    subtitles: ProfileSubtitleSettings = Field(default_factory=ProfileSubtitleSettings)
     validation: ProfileValidationSettings = Field(default_factory=ProfileValidationSettings)
     promotion: ProfilePromotionSettings = Field(default_factory=ProfilePromotionSettings)
 
@@ -181,14 +196,57 @@ class EncodingProfile(BaseModel):
                 raise ValueError("av1an backend requires [av1an] settings")
             if nvenc is not None:
                 raise ValueError("av1an backend does not accept [nvenc] settings")
-        else:
+        elif self.backend == "ffmpeg_nvenc":
             if nvenc is None:
                 raise ValueError("ffmpeg_nvenc backend requires [nvenc] settings")
             if av1an is not None:
                 raise ValueError("ffmpeg_nvenc backend does not accept [av1an] settings")
             if nvenc.tone_mapping_processor == "opencl" and self.vapoursynth.mode != "generated":
                 raise ValueError("OpenCL tone mapping requires generated VapourSynth preprocessing")
+        elif av1an is not None or nvenc is not None:
+            raise ValueError("audio backend does not accept [av1an] or [nvenc] settings")
+
+        if self.backend == "audio":
+            self._validate_audio_backend(av1an=av1an, nvenc=nvenc)
+        else:
+            self._validate_video_backend()
         return self
+
+    def _validate_audio_backend(
+        self,
+        *,
+        av1an: ProfileAv1anSettings | None,
+        nvenc: ProfileNvencSettings | None,
+    ) -> None:
+        del av1an, nvenc
+        if self.video is not None:
+            raise ValueError("audio backend does not accept [video] settings")
+        audio = self.audio
+        if audio.copies_source:
+            if audio.normalize:
+                raise ValueError("codec = \"copy\" cannot normalize audio")
+            if audio.bitrate is not None:
+                raise ValueError("codec = \"copy\" does not accept an audio bitrate")
+            if self.validation.minimum_size_reduction_percent is not None:
+                raise ValueError(
+                    "codec = \"copy\" cannot guarantee size reduction; "
+                    "remove minimum_size_reduction_percent"
+                )
+            return
+        if audio.bitrate is None:
+            raise ValueError("audio backend requires an audio bitrate unless codec is \"copy\"")
+
+    def _validate_video_backend(self) -> None:
+        if self.video is None:
+            raise ValueError(f"{self.backend} backend requires [video] settings")
+        if self.audio.copies_source:
+            raise ValueError(f"{self.backend} backend requires a transcoding audio codec, not copy")
+        if self.audio.normalize:
+            raise ValueError("audio loudness normalization is only supported by the audio backend")
+        if self.audio.bitrate is None:
+            raise ValueError(f"{self.backend} backend requires an audio bitrate")
+        if self.audio.channels is None:
+            raise ValueError(f"{self.backend} backend requires target audio channels")
 
 
 class ProfileDocument(EncodingProfile):
@@ -213,7 +271,6 @@ class ProfileDocument(EncodingProfile):
             exclude_none=True,
         )
         return EncodingProfile.model_validate(payload)
-
 
 def _iterable_values(value: object) -> list[object]:
     if not isinstance(value, Iterable):

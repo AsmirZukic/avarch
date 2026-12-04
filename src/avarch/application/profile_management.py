@@ -97,54 +97,63 @@ def render_profile_document(document: ProfileDocument) -> str:
             f"tags = {_toml_string_list(document.tags)}",
             f"known_limitations = {_toml_string_list(document.known_limitations)}",
             "",
-        ]
-    )
-    lines.extend(
-        [
             f"backend = {_toml_escape(document.backend)}",
             f"container = {_toml_escape(document.container)}",
             "",
+        ]
+    )
+    if document.backend == "audio":
+        _append_audio_sections(lines, document)
+        return "\n".join(lines)
+
+    video = document.video
+    if video is None:
+        raise ProfileManagementError("Video profiles require [video] settings.")
+    lines.extend(
+        [
             "[match]",
             f"video_codec_not = {_toml_string_list(document.match.video_codec_not)}",
             "",
             "[video]",
-            f"max_width = {document.video.max_width}",
-            f"hdr_to_sdr = {_toml_bool(document.video.hdr_to_sdr)}",
-            f"source = {_toml_escape(document.video.source)}",
+            f"max_width = {video.max_width}",
+            f"hdr_to_sdr = {_toml_bool(video.hdr_to_sdr)}",
+            f"source = {_toml_escape(video.source)}",
             "",
         ]
     )
     if document.backend == "av1an":
+        av1an = document.av1an
         lines.extend(
             [
                 "[av1an]",
-                f"encoder = {_toml_escape(document.av1an.encoder)}",
-                f"workers = {_toml_scalar(document.av1an.workers)}",
-                f"video_args = {_toml_escape(document.av1an.video_args)}",
+                f"encoder = {_toml_escape(av1an.encoder)}",
+                f"workers = {_toml_scalar(av1an.workers)}",
+                f"video_args = {_toml_escape(av1an.video_args)}",
                 "",
             ]
         )
     else:
+        nvenc = document.nvenc
         lines.extend(
             [
                 "[nvenc]",
-                f"encoder = {_toml_escape(document.nvenc.encoder)}",
-                f"preset = {_toml_escape(document.nvenc.preset)}",
-                f"tune = {_toml_escape(document.nvenc.tune)}",
-                f"cq = {document.nvenc.cq:g}",
-                f"multipass = {_toml_escape(document.nvenc.multipass)}",
-                f"lookahead = {document.nvenc.lookahead}",
-                f"spatial_aq = {_toml_bool(document.nvenc.spatial_aq)}",
-                f"temporal_aq = {_toml_bool(document.nvenc.temporal_aq)}",
-                f"aq_strength = {document.nvenc.aq_strength}",
-                f"gpu = {document.nvenc.gpu}",
-                f"pixel_format = {_toml_escape(document.nvenc.pixel_format)}",
-                f"tone_mapping_processor = {_toml_escape(document.nvenc.tone_mapping_processor)}",
-                f"tone_mapping_algorithm = {_toml_escape(document.nvenc.tone_mapping_algorithm)}",
-                f"tone_mapping_peak = {document.nvenc.tone_mapping_peak:g}",
-                f"tone_mapping_param = {document.nvenc.tone_mapping_param:g}",
-                f"tone_mapping_desaturation = {document.nvenc.tone_mapping_desaturation:g}",
-                f"tone_mapping_scene_threshold = {document.nvenc.tone_mapping_scene_threshold:g}",
+                f"encoder = {_toml_escape(nvenc.encoder)}",
+                f"preset = {_toml_escape(nvenc.preset)}",
+                f"tune = {_toml_escape(nvenc.tune)}",
+                f"cq = {nvenc.cq:g}",
+                f"multipass = {_toml_escape(nvenc.multipass)}",
+                f"lookahead = {nvenc.lookahead}",
+                f"spatial_aq = {_toml_bool(nvenc.spatial_aq)}",
+                f"temporal_aq = {_toml_bool(nvenc.temporal_aq)}",
+                f"aq_strength = {nvenc.aq_strength}",
+                f"gpu = {nvenc.gpu}",
+                f"pixel_format = {_toml_escape(nvenc.pixel_format)}",
+                f"tone_mapping_processor = {_toml_escape(nvenc.tone_mapping_processor)}",
+                f"tone_mapping_algorithm = {_toml_escape(nvenc.tone_mapping_algorithm)}",
+                f"tone_mapping_peak = {nvenc.tone_mapping_peak:g}",
+                f"tone_mapping_param = {nvenc.tone_mapping_param:g}",
+                f"tone_mapping_desaturation = {nvenc.tone_mapping_desaturation:g}",
+                f"tone_mapping_scene_threshold = {nvenc.tone_mapping_scene_threshold:g}",
                 "",
             ]
         )
@@ -152,10 +161,53 @@ def render_profile_document(document: ProfileDocument) -> str:
         [
             "[audio]",
             f"codec = {_toml_escape(document.audio.codec)}",
-            f"bitrate = {_toml_escape(document.audio.bitrate)}",
+            f"bitrate = {_toml_escape(_required_text(document.audio.bitrate, 'audio bitrate'))}",
             f"channels = {document.audio.channels}",
             f"languages = {_toml_string_list(document.audio.languages)}",
             "",
+        ]
+    )
+    _append_common_sections(lines, document)
+    _append_vapoursynth_section(lines, document)
+    return "\n".join(lines)
+
+
+def _append_audio_sections(lines: list[str], document: ProfileDocument) -> None:
+    audio = document.audio
+    lines.extend(
+        [
+            "[audio]",
+            f"codec = {_toml_escape(audio.codec)}",
+        ]
+    )
+    if audio.bitrate is not None:
+        lines.append(f"bitrate = {_toml_escape(audio.bitrate)}")
+    if audio.channels is not None:
+        lines.append(f"channels = {audio.channels}")
+    lines.extend(
+        [
+            f"languages = {_toml_string_list(audio.languages)}",
+            f"normalize = {_toml_bool(audio.normalize)}",
+            "",
+        ]
+    )
+    if audio.normalize:
+        lines.extend(
+            [
+                "[audio.loudness]",
+                f"i = {audio.loudness.i:g}",
+                f"tp = {audio.loudness.tp:g}",
+                f"lra = {audio.loudness.lra:g}",
+                f"mode = {_toml_escape(audio.loudness.mode)}",
+                "",
+            ]
+        )
+    _append_common_sections(lines, document)
+
+
+def _append_common_sections(lines: list[str], document: ProfileDocument) -> None:
+    lines.extend(
+        [
             "[subtitles]",
             f"languages = {_toml_string_list(document.subtitles.languages)}",
             f"keep_forced = {_toml_bool(document.subtitles.keep_forced)}",
@@ -173,7 +225,26 @@ def render_profile_document(document: ProfileDocument) -> str:
             "minimum_size_reduction_percent = "
             f"{document.validation.minimum_size_reduction_percent:g}"
         )
-    lines.append("")
+    lines.extend(
+        [
+            "",
+            "[promotion]",
+            f"require_smaller = {_toml_bool(document.promotion.require_smaller)}",
+        ]
+    )
+    if document.promotion.minimum_savings_percent is not None:
+        lines.append(
+            f"minimum_savings_percent = {document.promotion.minimum_savings_percent:g}"
+        )
+    lines.extend(
+        [
+            f"delete_rejected_output = {_toml_bool(document.promotion.delete_rejected_output)}",
+            "",
+        ]
+    )
+
+
+def _append_vapoursynth_section(lines: list[str], document: ProfileDocument) -> None:
     lines.extend(
         [
             "[vapoursynth]",
@@ -186,7 +257,12 @@ def render_profile_document(document: ProfileDocument) -> str:
         lines.append(f"script = {_toml_escape(str(document.vapoursynth.script))}")
     lines.append(f"entrypoint = {_toml_escape(document.vapoursynth.entrypoint)}")
     lines.append("")
-    return "\n".join(lines)
+
+
+def _required_text(value: str | None, label: str) -> str:
+    if value is None:
+        raise ProfileManagementError(f"Profile is missing {label}.")
+    return value
 
 
 def _primary_profile_search_path(config: AppConfig) -> Path | None:

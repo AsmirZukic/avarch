@@ -66,6 +66,20 @@ def verify_media_snapshot(media_file: MediaFile, *, expected_fingerprint: str) -
         raise StaleJobSourceError("Source fingerprint changed after enqueue.")
 
 
+def profile_requires_scene_detect(config: AppConfig, job: Job) -> bool:
+    """Whether the job's profile runs an Av1an/NVENC scene-detection stage.
+
+    Unknown or stale profiles default to ``True``; the plan stage validates the
+    profile before it can enqueue encode work.
+    """
+
+    try:
+        resolved = require_profile(config, job.profile_name)
+    except Exception:
+        return True
+    return resolved.profile.backend != "audio"
+
+
 def verify_job_profile(config: AppConfig, job: Job) -> None:
     identity = planning_identity(require_profile(config, job.profile_name))
     if identity.profile_hash != job.profile_hash:

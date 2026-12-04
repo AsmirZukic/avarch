@@ -44,7 +44,9 @@ def test_user_profiles_load_through_registry(tmp_path: Path) -> None:
     profile = registry.get("my_1080p")
 
     assert profile.origin == ProfileOrigin.USER
-    assert profile.profile.video.max_width == 1920
+    video = profile.profile.video
+    assert video is not None
+    assert video.max_width == 1920
     assert profile.profile.vapoursynth.template == tmp_path / ".avarch" / "scripts" / "custom.vpy"
 
 
@@ -98,6 +100,7 @@ def test_validate_all_reports_loaded_profiles(tmp_path: Path) -> None:
 
     assert summary.ok is True
     assert [profile.name for profile in summary.valid] == [
+        "audio_normalize",
         "av1_1080p_sdr",
         "av1_nvenc_1080p_sdr",
     ]

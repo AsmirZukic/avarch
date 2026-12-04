@@ -13,7 +13,7 @@ class SizeDecision(StrEnum):
 @dataclass(frozen=True, slots=True)
 class SizePolicy:
     require_smaller: bool
-    minimum_savings_percent: float
+    minimum_savings_percent: float | None
 
 
 def evaluate_size_policy(
@@ -28,6 +28,8 @@ def evaluate_size_policy(
     if original_size == 0:
         return SizeDecision.ACCEPT
 
+    if policy.minimum_savings_percent is None:
+        return SizeDecision.ACCEPT
     savings_percent = ((original_size - encoded_size) / original_size) * 100
     if savings_percent < policy.minimum_savings_percent:
         return SizeDecision.REJECT_MINIMUM_SAVINGS_NOT_MET
