@@ -28,6 +28,7 @@ def test_builtin_audio_profile_needs_no_video_encoder() -> None:
     assert resolved.profile.nvenc is None
     assert resolved.profile.audio.normalize is True
     assert resolved.profile.audio.loudness.i == -16.0
+    assert resolved.profile.audio.loudness.tp == -2.0
     assert resolved.profile.audio.channels is None
 
 

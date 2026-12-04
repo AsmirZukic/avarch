@@ -378,7 +378,7 @@ languages = []            # empty means "any", ranked by commentary/default/inde
 
 [audio.loudness]
 i = -16.0
-tp = -1.5
+tp = -2.0
 lra = 11.0
 mode = "two-pass"         # measure first, then apply linear normalization
 
@@ -400,6 +400,13 @@ The plan exposes the same review surface as video plans, and promotion writes
 `keep-original` promotion because full-decode replacement evidence currently
 proves video coverage only; in-place replacement for audio plans is not offered
 yet.
+
+The true-peak target is a target, not a guarantee: two-pass `loudnorm` hits it in
+linear mode, but lossy encoders such as Opus overshoot it by roughly 1 to 2 dB on
+dense material. The built-in profile uses `-2.0 dBTP` so encoded output stays at
+or below full scale on typical sources; check the output with
+`ffmpeg -i output -af loudnorm=print_format=json -f null -` if peak headroom is
+critical.
 
 ### First-Class Custom `.vpy` Templates
 

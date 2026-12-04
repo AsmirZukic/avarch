@@ -9,6 +9,7 @@ known_limitations = [
   "Only one audio track is kept.",
   "Promotion is limited to keep-original.",
   "loudnorm supports at most 5.1 channel layouts; wider layouts are rejected by FFmpeg.",
+  "Lossy audio encoders overshoot the true-peak target; the default -2 dBTP leaves headroom for that.",
 ]
 
 backend = "audio"
@@ -22,7 +23,7 @@ languages = []
 
 [audio.loudness]
 i = -16.0
-tp = -1.5
+tp = -2.0
 lra = 11.0
 mode = "two-pass"
 

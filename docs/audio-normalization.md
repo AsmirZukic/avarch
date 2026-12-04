@@ -122,6 +122,27 @@ Recorded after implementation:
    (`Video: stream-copied, no re-encode`, selected audio stream, loudness
    targets, `Backend: audio`) and writes `audio.command.json` instead of
    `av1an.command.json`/`*.vpy`.
+7. Real episode: `Rick and Morty - S02E02 - Mortynight Run Bluray-1080p.mp4`
+   (22:46, HEVC 1080p, AAC 5.1), workspace `/tmp/avarch-rick`,
+   `avarch workflow run --profile audio_normalize --file ... --confirm`:
+
+   | | Source | Promoted output |
+   |---|---|---|
+   | Container | mp4 | mkv |
+   | Video | hevc | hevc, stream copy, md5-identical |
+   | Audio | aac 5.1 eng | opus 5.1 eng (6 channels kept) |
+   | Integrated loudness | `-17.06 LUFS` | `-16.18 LUFS` |
+   | True peak | `+2.17 dBTP` | `+0.18 dBTP` |
+   | Size | 381,074,028 B | 365,977,340 B |
+
+   Wall time `5m00s` (two full-file audio passes). Job reached `promoted`,
+   promotion `keep-original`, source mtime and size unchanged.
+8. True-peak study on a 120 s slice of the same episode (source `-0.03 dBTP`):
+   two-pass linear `loudnorm` lands on `-1.50 dBTP` for a PCM render but Opus
+   160k overshoots to `-0.04 dBTP`; with a `-2.5 dBTP` target the Opus output
+   measures `-0.69 dBTP`, and with `-3.0 dBTP` it measures `-1.60 dBTP`. The
+   true-peak target is therefore a target, not a guarantee, and the built-in
+   profile uses `-2.0 dBTP` instead of `-1.5 dBTP` for that reason.
 
 ## 7. Deferred follow-ups
 
@@ -131,7 +152,15 @@ Recorded after implementation:
 - Destructive replacement (`replace-atomic`) for audio plans, which needs
   audio-only coverage evidence and an approval flow that names audio explicitly.
 - Loudness verification inside validation (currently normalization is proven by
-  the render command and receipt, not by a post-render measurement).
+  the render command and receipt, not by a post-render measurement). A
+  post-render true-peak check would have caught the Opus overshoot recorded in
+  §6 item 8; it needs a second audio-only decode per job, so it belongs behind a
+  profile opt-in.
+- Post-encode peak limiting. Opus overshoots the linear `loudnorm` true-peak
+  target by roughly 1.9 dB on hot sources (`+2.17 dBTP` source became
+  `+0.18 dBTP` with a `-2.0 dBTP` target). A limiter before encoding cannot fix
+  inter-sample overshoot introduced by the encoder; the honest options are a
+  lower target or a verify-and-re-encode loop.
 - Explicit `probe`-level support for audio-only containers beyond what FFmpeg can
   write to Matroska (e.g. `.mp3`, `.ogg`, `.wav`), which today needs a profile
   edit plus `scanner.extensions` entries.
