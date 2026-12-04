@@ -220,7 +220,7 @@ def validate_promotion_preflight(
         try:
             final_path = derive_keep_original_path(
                 source_path,
-                container=plan.execution_identity.final_container,
+                container=plan.output_container,
                 suffix=plan.promotion.keep_original_name_suffix,
             )
         except PromotionPathConflictError as exc:
@@ -631,6 +631,12 @@ async def _execute_claimed_promotion(
     return _finish_cleanup(engine, promotion_id, plan)
 
 
+def _planned_video_stream_index(plan: TranscodePlan) -> int | None:
+    if plan.encoding_backend == "audio":
+        return plan.audio_render.video_stream_index
+    return plan.video.source_stream_index
+
+
 def _finish_cleanup(engine: Engine, promotion_id: int, plan: TranscodePlan) -> PromotionRecord:
     cleanup_error = _cleanup_after_success(engine, promotion_id, plan)
     with Session(engine) as session, session.begin():
@@ -654,14 +660,16 @@ async def _validate_replacement_before_install(
     staging_path: Path,
     heartbeat: PromotionHeartbeat,
 ) -> None:
+    video_stream_index = _planned_video_stream_index(plan)
     task = asyncio.create_task(
         asyncio.to_thread(
             validate_replacement_media,
             plan.input_path,
             staging_path,
             duration_seconds=plan.validation.source_duration_seconds,
-            source_video_index=plan.video.source_stream_index,
+            source_video_index=video_stream_index,
             source_audio_index=plan.audio.source_stream_index if plan.audio is not None else None,
+            expect_video=video_stream_index is not None,
         )
     )
     try:

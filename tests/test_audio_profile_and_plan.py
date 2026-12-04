@@ -15,7 +15,9 @@ from tests.audio_fixtures import (
     audio_profile_document_data,
     planning_context,
     probe_without_video_stream,
+    resolved_audio_profile,
 )
+from tests.probe_fixtures import representative_probe_payload
 
 
 def test_builtin_audio_profile_needs_no_video_encoder() -> None:
@@ -29,7 +31,7 @@ def test_builtin_audio_profile_needs_no_video_encoder() -> None:
     assert resolved.profile.audio.normalize is True
     assert resolved.profile.audio.loudness.i == -16.0
     assert resolved.profile.audio.loudness.tp == -2.0
-    assert resolved.profile.audio.channels is None
+    assert resolved.profile.audio.channels == 2
 
 
 @pytest.mark.parametrize(
@@ -112,10 +114,38 @@ def test_audio_plan_expects_the_copied_video_and_source_channels(tmp_path: Path)
     assert policy.expected_audio_language == "eng"
 
 
-def test_audio_plan_promotes_non_destructively(tmp_path: Path) -> None:
+def test_builtin_profile_downmixes_to_stereo_mkv(tmp_path: Path) -> None:
+    plan = build_plan(
+        planning_context(tmp_path, profile=_builtin_audio_profile()),
+        data_dir=tmp_path / ".avarch",
+    )
+
+    assert plan.output_container == "mkv"
+    assert plan.output_path.suffix == ".mkv"
+    assert plan.audio is not None
+    assert plan.audio.target_channels == 2
+    assert plan.audio.target_codec == "libopus"
+    assert plan.audio.target_bitrate == "160k"
+    assert plan.audio_render.audio_channels == 2
+    assert plan.validation.expected_audio_channels == 2
+
+
+def _builtin_audio_profile():
+    from avarch.config import AppConfig
+    from avarch.profiles.registry import ProfileRegistry
+
+    config = AppConfig.model_validate({"profile_registry": {"search_paths": []}})
+    return ProfileRegistry.from_config(config).get("audio_normalize")
+
+
+def test_audio_plan_allows_in_place_promotion(tmp_path: Path) -> None:
     plan = build_plan(planning_context(tmp_path), data_dir=tmp_path / ".avarch")
 
-    assert plan.promotion.allowed_modes == ("keep-original",)
+    assert plan.promotion.allowed_modes == (
+        "keep-original",
+        "move-original-to-backup",
+        "replace-atomic",
+    )
     assert plan.promotion.keep_original_name_suffix == ".avarch-audio"
 
 
@@ -204,6 +234,88 @@ def test_audio_plan_rejects_a_video_encoder_command() -> None:
 
     with pytest.raises(ValidationError, match="video encoder"):
         TranscodePlan.model_validate(plan_payload)
+
+
+def test_auto_output_keeps_mp4_container_and_source_audio_quality(tmp_path: Path) -> None:
+    payload = representative_probe_payload()
+    payload["format"]["format_name"] = "mov,mp4,m4a,3gp,3g2,mj2"
+    audio = payload["streams"][1]
+    audio["codec_name"] = "aac"
+    audio["bit_rate"] = "224000"
+    profile = resolved_audio_profile(codec="auto", bitrate="auto", container="auto")
+
+    plan = build_plan(
+        planning_context(tmp_path, profile=profile, probe_payload=payload),
+        data_dir=tmp_path / ".avarch",
+    )
+
+    assert plan.output_container == "mp4"
+    assert plan.output_path.name.endswith(".avarch-audio.mp4")
+    assert plan.audio_render.container == "mp4"
+    assert plan.audio_render.audio_codec == "aac"
+    assert plan.audio_render.audio_bitrate == "320k"
+    assert plan.validation.accepted_container_names == ["mov,mp4,m4a,3gp,3g2,mj2"]
+    assert plan.validation.expected_audio_codec == "aac"
+
+
+def test_auto_output_keeps_matroska_and_caps_source_bitrate(tmp_path: Path) -> None:
+    payload = representative_probe_payload()
+    audio = payload["streams"][1]
+    audio["codec_name"] = "eac3"
+    audio["bit_rate"] = "640000"
+    profile = resolved_audio_profile(codec="auto", bitrate="auto")
+
+    plan = build_plan(
+        planning_context(tmp_path, profile=profile, probe_payload=payload),
+        data_dir=tmp_path / ".avarch",
+    )
+
+    assert plan.output_container == "mkv"
+    assert plan.audio_render.audio_codec == "libopus"
+    assert plan.audio_render.audio_bitrate == "512k"
+
+
+def test_auto_bitrate_falls_back_to_a_multichannel_default(tmp_path: Path) -> None:
+    profile = resolved_audio_profile(codec="auto", bitrate="auto")
+    plan = build_plan(
+        planning_context(tmp_path, profile=profile),
+        data_dir=tmp_path / ".avarch",
+    )
+
+    assert plan.audio_render.audio_codec == "libopus"
+    assert plan.audio_render.audio_bitrate == "256k"
+
+
+def test_auto_audio_settings_are_rejected_for_video_backends() -> None:
+    for override in ({"codec": "auto"}, {"bitrate": "auto"}):
+        audio_settings: dict[str, object] = {
+            "codec": "libopus",
+            "bitrate": "128k",
+            "channels": 2,
+        }
+        audio_settings.update(override)
+        data = audio_profile_document_data()
+        data.update(
+            {
+                "backend": "av1an",
+                "video": {"max_width": 1920},
+                "av1an": {"encoder": "svt-av1", "workers": 1, "video_args": "--crf 28"},
+                "audio": audio_settings,
+            }
+        )
+        with pytest.raises(ValidationError):
+            ProfileDocument.model_validate(data)
+
+    mp4 = audio_profile_document_data(container="mp4")
+    mp4.update(
+        {
+            "backend": "av1an",
+            "video": {"max_width": 1920},
+            "av1an": {"encoder": "svt-av1", "workers": 1, "video_args": "--crf 28"},
+        }
+    )
+    with pytest.raises(ValidationError, match="container"):
+        ProfileDocument.model_validate(mp4)
 
 
 def _video_plan_payload_for_audio_backend() -> dict[str, object]:

@@ -21,6 +21,13 @@ from avarch.models.execution import InvalidExecutionPlanError
 from avarch.models.plan import AudioLoudnessTargets, AudioRenderSpec
 
 LOUDNORM_FILTER = "loudnorm"
+AUDIO_LIMITER_HEADROOM_DB = 2.0
+CHANNEL_LAYOUT_NAMES: dict[int, str] = {
+    1: "mono",
+    2: "stereo",
+    6: "5.1",
+    8: "7.1",
+}
 LOUDNORM_MEASUREMENT_NAME = "loudnorm-measurement-v1"
 
 _MEASUREMENT_FIELDS = (
@@ -79,8 +86,42 @@ def _loudnorm_targets(loudness: AudioLoudnessTargets) -> str:
     return f"I={loudness.i:g}:TP={loudness.tp:g}:LRA={loudness.lra:g}"
 
 
+def peak_limiter_filter(loudness: AudioLoudnessTargets) -> str:
+    """Clamp sample peaks below the true-peak target.
+
+    Lossy encoders overshoot the loudnorm true-peak target by roughly 2 to 3 dB
+    on dense material, so the limiter leaves that much extra headroom before
+    encoding.
+    """
+
+    ceiling = loudness.tp - AUDIO_LIMITER_HEADROOM_DB
+    return f"alimiter=limit={ceiling:g}dB:level=false"
+
+
 def loudnorm_measure_filter(loudness: AudioLoudnessTargets) -> str:
     return f"{LOUDNORM_FILTER}={_loudnorm_targets(loudness)}:print_format=json"
+
+
+def channel_layout_filter(spec: AudioRenderSpec) -> str | None:
+    """Force the target channel layout before normalization.
+
+    Downmixing after ``loudnorm`` would invalidate the measured gain and can
+    raise peaks above the limiter ceiling, so the layout conversion runs first
+    and normalization measures the downmixed signal.
+    """
+
+    if spec.audio_channels is None:
+        return None
+    layout = CHANNEL_LAYOUT_NAMES.get(spec.audio_channels)
+    if layout is None:
+        raise InvalidExecutionPlanError(
+            f"Unsupported audio channel count: {spec.audio_channels}"
+        )
+    return f"aformat=channel_layouts={layout}"
+
+
+def _join_filters(*parts: str | None) -> str:
+    return ",".join(part for part in parts if part)
 
 
 def loudnorm_apply_filter(
@@ -95,7 +136,8 @@ def loudnorm_apply_filter(
         f":measured_thresh={measurement.input_thresh}"
         f":offset={measurement.target_offset}"
         ":linear=true"
-        ":print_format=summary"
+        ":print_format=summary,"
+        f"{peak_limiter_filter(loudness)}"
     )
 
 
@@ -115,7 +157,7 @@ def build_loudnorm_measure_command(spec: AudioRenderSpec) -> list[str]:
         "-map",
         f"0:{spec.audio_stream_index}",
         "-af",
-        loudnorm_measure_filter(loudness),
+        _join_filters(channel_layout_filter(spec), loudnorm_measure_filter(loudness)),
         "-f",
         "null",
         "-",
@@ -182,8 +224,15 @@ def build_audio_render_command(
                 )
             audio_filter = loudnorm_apply_filter(loudness, measurement)
         else:
-            audio_filter = f"{LOUDNORM_FILTER}={_loudnorm_targets(loudness)}"
-        command.extend(["-af", audio_filter])
+            audio_filter = (
+                f"{LOUDNORM_FILTER}={_loudnorm_targets(loudness)},"
+                f"{peak_limiter_filter(loudness)}"
+            )
+        command.extend(["-af", _join_filters(channel_layout_filter(spec), audio_filter)])
+    elif spec.audio_action == "transcode":
+        layout_filter = channel_layout_filter(spec)
+        if layout_filter is not None:
+            command.extend(["-af", layout_filter])
     command.extend(audio_arguments)
     if spec.subtitle_stream_indexes:
         command.extend(["-c:s", "copy"])
@@ -193,7 +242,7 @@ def build_audio_render_command(
             "pipe:1",
             "-nostats",
             "-f",
-            "matroska",
+            "matroska" if spec.container == "mkv" else "mp4",
             output_path,
         ]
     )

@@ -108,6 +108,14 @@ class ProfileAudioSettings(BaseModel):
     def copies_source(self) -> bool:
         return self.codec == "copy"
 
+    @property
+    def derives_codec(self) -> bool:
+        return self.codec == "auto"
+
+    @property
+    def derives_bitrate(self) -> bool:
+        return self.bitrate == "auto"
+
 
 class ProfileSubtitleSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -176,7 +184,7 @@ class EncodingProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     backend: Literal["av1an", "ffmpeg_nvenc", "audio"]
-    container: Literal["mkv"]
+    container: Literal["mkv", "mp4", "auto"] = "mkv"
     vapoursynth: ProfileVapourSynthSettings = Field(default_factory=ProfileVapourSynthSettings)
     match: ProfileMatchSettings = Field(default_factory=ProfileMatchSettings)
     video: ProfileVideoSettings | None = None
@@ -227,6 +235,8 @@ class EncodingProfile(BaseModel):
                 raise ValueError("codec = \"copy\" cannot normalize audio")
             if audio.bitrate is not None:
                 raise ValueError("codec = \"copy\" does not accept an audio bitrate")
+            if audio.channels is not None:
+                raise ValueError("codec = \"copy\" cannot change the channel layout")
             if self.validation.minimum_size_reduction_percent is not None:
                 raise ValueError(
                     "codec = \"copy\" cannot guarantee size reduction; "
@@ -237,10 +247,16 @@ class EncodingProfile(BaseModel):
             raise ValueError("audio backend requires an audio bitrate unless codec is \"copy\"")
 
     def _validate_video_backend(self) -> None:
+        if self.container != "mkv":
+            raise ValueError(f"{self.backend} backend requires container = \"mkv\"")
         if self.video is None:
             raise ValueError(f"{self.backend} backend requires [video] settings")
         if self.audio.copies_source:
             raise ValueError(f"{self.backend} backend requires a transcoding audio codec, not copy")
+        if self.audio.derives_codec:
+            raise ValueError(f"{self.backend} backend requires an explicit audio codec")
+        if self.audio.derives_bitrate:
+            raise ValueError(f"{self.backend} backend requires an explicit audio bitrate")
         if self.audio.normalize:
             raise ValueError("audio loudness normalization is only supported by the audio backend")
         if self.audio.bitrate is None:

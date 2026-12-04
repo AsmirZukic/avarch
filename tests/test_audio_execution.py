@@ -86,7 +86,19 @@ def test_single_pass_render_skips_measurement_parameters(tmp_path: Path) -> None
     command = build_audio_render_command(spec, "/out/clip.mkv")
     audio_filter = command[command.index("-af") + 1]
 
-    assert audio_filter == "loudnorm=I=-16:TP=-1.5:LRA=11"
+    assert audio_filter == (
+        "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=-3.5dB:level=false"
+    )
+
+
+def test_two_pass_render_limits_peaks_below_the_true_peak_target(tmp_path: Path) -> None:
+    spec = _render_spec(tmp_path)
+    measurement = parse_loudnorm_measurement(FFMPEG_LOUDNORM_STDERR)
+
+    command = build_audio_render_command(spec, "/out/clip.mkv", measurement=measurement)
+    audio_filter = command[command.index("-af") + 1]
+
+    assert audio_filter.endswith(",alimiter=limit=-3.5dB:level=false")
 
 
 def test_render_copies_video_track_and_selected_audio_only(tmp_path: Path) -> None:
@@ -127,6 +139,23 @@ def test_render_maps_selected_subtitles_and_target_channels(tmp_path: Path) -> N
         if token == "-map" and command[index + 1] not in {"0:0", "0:1"}
     ]
     assert subtitle_maps == ["0:3"]
+
+
+def test_downmix_runs_before_normalization_and_limiting(tmp_path: Path) -> None:
+    spec = _render_spec(tmp_path, channels=2)
+    measurement = parse_loudnorm_measurement(FFMPEG_LOUDNORM_STDERR)
+
+    measure_command = build_loudnorm_measure_command(spec)
+    render_command = build_audio_render_command(
+        spec, "/out/clip.mkv", measurement=measurement
+    )
+
+    assert measure_command[measure_command.index("-af") + 1].startswith(
+        "aformat=channel_layouts=stereo,loudnorm="
+    )
+    render_filter = render_command[render_command.index("-af") + 1]
+    assert render_filter.startswith("aformat=channel_layouts=stereo,loudnorm=")
+    assert render_filter.endswith(",alimiter=limit=-3.5dB:level=false")
 
 
 def test_measurement_parser_reads_the_ffmpeg_json_block() -> None:

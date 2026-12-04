@@ -1,7 +1,7 @@
 # Audio-only normalization backend
 
-**Status:** implemented (end-to-end verified, see §6)
-**Branch:** `feat/audio-normalization`
+**Status:** implemented and verified in place (see §6)
+**Branch:** `feat/audio-normalization` (merged to `main`)
 **Applies to:** plan schema 7, profile schema 1, validation policy schema 2
 
 This is a work tracker, not a claim that normalization preserves the original
@@ -27,15 +27,22 @@ In scope:
   - re-encoded through FFmpeg `loudnorm` two-pass normalization, or
   - stream-copied unchanged (`codec = "copy"`, useful for "keep only this
     track" workflows).
+- The selected stream is downmixed to stereo (`channels = 2`) before
+  normalization, so measurement and limiting see the encoded signal.
+- Output is always the profile container (`mkv` for the built-in profile);
+  `.mp4` sources are replaced in place with Matroska content and renamed to
+  `.mkv` by the operator.
+- In-place `replace-atomic` promotion is supported for audio plans: replacement
+  evidence decodes both files, compares decoded audio coverage, and (when the
+  plan copies video) compares every video frame's relative timestamp.
 - Subtitles, chapters, and global metadata are copied as today.
 - The plan, artifact, scheduler, validation, and promotion flow are unchanged
   in shape: `plan -> encode -> validate -> promote`.
 - One built-in profile: `audio_normalize`.
 
 Out of scope (deferred, see §7): keeping multiple audio tracks, dropping the
-video stream entirely, per-stream loudness targets, destructive in-place
-replacement for audio plans, and audio-only source containers other than what
-FFmpeg can write to Matroska.
+video stream entirely, per-stream loudness targets, promotion-time renaming, and
+audio-only source containers other than what FFmpeg can write to Matroska.
 
 ## 3. Decisions
 
@@ -44,24 +51,30 @@ FFmpeg can write to Matroska.
 | D1 | New backend value `audio` instead of a boolean on the existing profiles | Execution, validation, and promotion all switch on the backend; a flag would require `if backend or flag` checks everywhere. |
 | D2 | Video is always stream-copied, never dropped | "Does not want to encode" means no video re-encode. Dropping video changes the media (loses picture) and needs its own opt-in. |
 | D3 | Two-pass `loudnorm` (measure, then linear apply) is the default | One extra audio-only decode per file; single-pass dynamic mode drifts off target and pumps on quiet sources. `mode = "single-pass"` is available per profile. |
-| D4 | Default targets `I = -16 LUFS`, `TP = -1.5 dBTP`, `LRA = 11 LU` | Common streaming/portable playback target. Per-profile overrides. |
-| D5 | `channels` is optional for audio profiles | Omitting it keeps the source channel layout. A fixed `channels = 2` silently downmixes surround. |
-| D6 | Audio plans allow only `keep-original` promotion | Replacement install requires full-decode video coverage evidence; audio-only replacement evidence is deferred. Non-destructive is the only safe option today. |
-| D7 | Promoted file suffix for audio plans is `.avarch-audio.<container>` | `Movie.av1.mkv` next to an un-encoded video is misleading. |
+| D4 | Default targets `I = -16 LUFS`, `TP = -2 dBTP`, `LRA = 11 LU` | Common streaming/portable playback target. A limiter runs 2 dB below the TP target so lossy encoders do not clip. Per-profile overrides. |
+| D5 | Built-in profile downmixes to stereo (`channels = 2`) | Phone/TV playback and a single predictable layout. The downmix filter runs before normalization so the measured gain matches the encoded signal. `channels` stays optional per profile. |
+| D6 | Audio plans allow all promotion modes, including `replace-atomic` | Replacement evidence now covers audio: full decode plus decoded audio coverage, and video frame coverage when the plan copies video. `--delete-backup` keeps disk usage flat. |
+| D7 | Promoted file suffix for keep-original audio plans is `.avarch-audio.<container>` | `Movie.av1.mkv` next to an un-encoded video is misleading. |
 | D8 | Audio plans consume the `cheap_workers` capacity slot | Normalization decodes and encodes audio only; it must not occupy AV1/NVENC slots. |
 | D9 | Plan schema 7 is additive; schema 5 and 6 remain loadable | Old workspace plan artifacts and queued jobs keep working. |
 | D10 | Work/queue key contracts bump to `work-v6` / `queue-job-v2` | The preprocessing identity parameter is renamed; old keys must not silently collide with different semantics. |
+| D11 | Output container is forced to the profile container (`mkv`) | The operator wants no `.mp4` left in the library; audio normalization therefore never writes MP4. |
+| D12 | `codec = auto` and `bitrate = auto` resolve per plan | `mkv -> libopus`, `mp4 -> aac`; bitrate is the source bitrate floored by codec and channel count and capped at 512k, so 5.1 sources are not silently degraded. |
 
 ## 4. Contract changes
 
 - `TRANSCODE_PLAN_SCHEMA_VERSION`: 6 -> 7.
-- New: `AUDIO_RENDER_SCHEMA_VERSION = 1`, `AUDIO_RENDER_CONTRACT_VERSION = 2`? No:
-  `AUDIO_RENDER_CONTRACT_VERSION = 1`.
+- New: `AUDIO_RENDER_SCHEMA_VERSION = 1`, `AUDIO_RENDER_CONTRACT_VERSION = 1`.
 - New hash contract: `AUDIO_RENDER_SPEC_HASH_CONTRACT = "audio-render-spec-v1"`.
 - `WORK_KEY_CONTRACT`: `work-v5` -> `work-v6`.
 - `QUEUE_CONTRACT`: `queue-job-v1` -> `queue-job-v2`.
-- `ExecutionIdentity` gains `audio_render_contract_version` and
-  `backend = "audio"`.
+- `ExecutionIdentity` gains `audio_render_contract_version`, `backend = "audio"`,
+  and an optional `final_container` (audio plans derive it from the render spec).
+- `AudioRenderSpec` carries `container`, `normalize_mode`, action, layout, codec,
+  bitrate, and loudness targets; `-af` chains layout conversion, `loudnorm`, and
+  `alimiter`.
+- `AudioPlan` gains `source_bit_rate`; `AudioStream` probe data records
+  `bit_rate`.
 - `EncodeResultReceipt.backend` accepts `"audio"`; `video_output_path` and
   `video_output_size` become optional; new `measurement_json`.
 - `ValidationPolicy.expected_video_codec` becomes `str`, and
@@ -71,6 +84,8 @@ FFmpeg can write to Matroska.
   `audio_command_json`.
 - `PromotionPolicy.keep_original_name_suffix` becomes `str` (the field already
   existed and was unused).
+- `validate_replacement_media` gains `expect_video`; audio-only replacements
+  compare decoded audio coverage instead of failing closed on missing frames.
 
 ## 5. Work items
 
@@ -87,12 +102,14 @@ Status values: `not started`, `in progress`, `implemented`, `verified`,
 | P6 | Artifacts | Write `plan.json`, `audio.command.json`, `validation-policy.json` without `.vpy`; plan dry-run summary shows the audio decisions | `adapters/filesystem/plans.py`, `application/plan_artifacts.py`, `cli.py` | verified | `test_audio_plan_artifact_bundle_contains_no_vapoursynth_script`; manual `avarch plan` output |
 | P7 | Execution | `loudnorm` measure + render commands, measurement parsing, atomic output placement, receipt reuse, preflight (`loudnorm` filter, codecs) | `adapters/audio.py`, `adapters/execution.py` | verified | `tests/test_audio_execution.py` (11 tests) |
 | P8 | Validation | Video expectations become source-copy expectations (count 0 allowed); audio expectations from the profile; optional savings floor | `models/validation.py`, `adapters/validation.py`, `application/planning.py`, `domain/size.py`, `profiles/models.py` | verified | `tests/test_audio_validation.py`, `tests/test_size_policy.py` |
-| P9 | Promotion | `.avarch-audio` keep-original suffix, keep-original-only modes for audio plans, work cleanup tolerates missing video intermediate | `models/promotion.py`, `domain/promotion.py`, `adapters/promotion_service.py`, `application/planning.py` | verified | `tests/test_promotion_paths.py`; manual `workflow run --confirm` (cleanup complete) |
+| P9 | Promotion | `.avarch-audio` keep-original suffix, in-place modes enabled for audio plans, replacement evidence covers audio-only and video-copied plans, work cleanup tolerates a missing video intermediate | `models/promotion.py`, `domain/promotion.py`, `adapters/promotion_service.py`, `adapters/replacement_validation.py`, `application/planning.py` | verified | `tests/test_promotion_paths.py`, `tests/test_replacement_validation.py`; two real episodes replaced in place |
+| P9b | Stereo + mkv | Built-in profile forces `channels = 2` and `container = "mkv"`; layout conversion runs before `loudnorm`; auto codec/bitrate resolve per plan | `adapters/audio.py`, `profiles/models.py`, `application/planning.py`, `profiles/builtin/audio_normalize.toml` | verified | `test_downmix_runs_before_normalization_and_limiting`, `test_builtin_profile_downmixes_to_stereo_mkv`; real episodes measured at `-3.2/-2.8 dBTP` |
 | P10 | Scheduler/queue | Plan stage advances to `ENCODE` (no scene detect), scene-detect sink skipped, audio command details, cheap resource class, retry stage, screening identity comparison | `adapters/scheduler_workers.py`, `adapters/job_preparation.py`, `adapters/sqlite/queue_control.py`, `domain/scheduler.py` | verified | `tests/test_audio_scheduler.py` (5 tests) |
 | P11 | Profile rendering | Profile TOML rendering emits the audio shape (`[audio]`, `[audio.loudness]`, no `[video]`/`[vapoursynth]`) | `application/profile_management.py` | verified | `test_audio_backend_rejects_video_settings`; manual `render_profile_document` run |
 | P12 | CLI | `plan` summary for audio plans; `vpy check` rejects audio profiles with a clear message; `--check-vpy` skipped for audio plans | `cli.py` | verified | manual `avarch plan --profile audio_normalize`; `avarch workflow run` |
 | P13 | Docs | README audio normalization section, plan/artifact/promotion updates; this tracker | `README.md`, `docs/audio-normalization.md` | verified | review |
 | P14 | Tests | End-to-end tests against real FFmpeg/ffprobe | `tests/test_audio_pipeline.py` | verified | `uv run pytest -q tests/test_audio_pipeline.py` |
+| P15 | Peak safety | `alimiter` two decibels below the true-peak target because Opus/AAC overshoot `loudnorm` | `adapters/audio.py` | verified | `test_two_pass_render_limits_peaks_below_the_true_peak_target`; real-episode measurements |
 
 ## 6. Verification evidence
 
@@ -141,26 +158,43 @@ Recorded after implementation:
    two-pass linear `loudnorm` lands on `-1.50 dBTP` for a PCM render but Opus
    160k overshoots to `-0.04 dBTP`; with a `-2.5 dBTP` target the Opus output
    measures `-0.69 dBTP`, and with `-3.0 dBTP` it measures `-1.60 dBTP`. The
-   true-peak target is therefore a target, not a guarantee, and the built-in
-   profile uses `-2.0 dBTP` instead of `-1.5 dBTP` for that reason.
+   true-peak target is therefore a target, not a guarantee; the render chain now
+   adds `alimiter` two decibels below it.
+9. In-place replacement with the final configuration (stereo, mkv, limiter), on
+   `/home/asmir/avarch-tests`, two real episodes, both
+   `promote 1 --mode replace-atomic --confirm --delete-backup`:
+
+   | | S05E02 (true MP4, AAC 5.1/224k) | S03E03 (MP4-named Matroska, Opus) |
+   |---|---|---|
+   | Video | hevc, md5 `a38eca01…` unchanged | av1, md5 `f0e98d52…` unchanged |
+   | Audio | opus stereo, normalizes | opus stereo, normalizes |
+   | Integrated loudness | `-16.12 LUFS` | `-16.19 LUFS` |
+   | True peak | `-3.18 dBTP` | `-2.82 dBTP` |
+   | Sample peak | `-3.3 dB` | `-2.8 dB` |
+   | Duration | 1342.607 s (source 1342.592) | 1405.402 s |
+   | Promotion | `replace-atomic`, `Source retained: none`, `Cleanup: complete` | same |
+
+   Both files were renamed `.mp4 -> .mkv` after promotion; `find -name '*.mp4'`
+   returned 0 and the video md5 stayed identical after the rename.
+10. Failure-mode evidence: an earlier promotion pair on a 3.9 GB tmpfs hit
+   `ENOSPC` while staging. Both jobs failed closed with
+   `Recovery required: unverified partial staging file`, and the source files
+   kept their original video md5. No promotion installed a partial file.
 
 ## 7. Deferred follow-ups
 
 - Keep multiple audio tracks / explicit stream indexes.
 - Drop the video stream (`-vn`) and audio-only containers (`mka`, `m4a`).
 - Per-stream loudness targets and `dynaudnorm` fallback.
-- Destructive replacement (`replace-atomic`) for audio plans, which needs
-  audio-only coverage evidence and an approval flow that names audio explicitly.
+- Promotion-time renaming. `replace-atomic` installs at the source path, so a
+  `.mp4` source keeps its name while holding Matroska content until it is renamed
+  to `.mkv`. Doing the rename inside promotion needs journal, recovery, and
+  media-inventory path updates; today the rename is an explicit operator step.
 - Loudness verification inside validation (currently normalization is proven by
   the render command and receipt, not by a post-render measurement). A
-  post-render true-peak check would have caught the Opus overshoot recorded in
-  §6 item 8; it needs a second audio-only decode per job, so it belongs behind a
+  post-render true-peak check would have caught the AAC overshoot recorded in
+  §6; it needs a second audio-only decode per job, so it belongs behind a
   profile opt-in.
-- Post-encode peak limiting. Opus overshoots the linear `loudnorm` true-peak
-  target by roughly 1.9 dB on hot sources (`+2.17 dBTP` source became
-  `+0.18 dBTP` with a `-2.0 dBTP` target). A limiter before encoding cannot fix
-  inter-sample overshoot introduced by the encoder; the honest options are a
-  lower target or a verify-and-re-encode loop.
 - Explicit `probe`-level support for audio-only containers beyond what FFmpeg can
   write to Matroska (e.g. `.mp3`, `.ogg`, `.wav`), which today needs a profile
   edit plus `scanner.extensions` entries.

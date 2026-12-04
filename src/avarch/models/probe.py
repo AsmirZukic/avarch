@@ -46,6 +46,7 @@ class AudioStream(BaseModel):
     codec: str | None = None
     language: str | None = None
     channels: int | None = Field(default=None, ge=0)
+    bit_rate: int | None = Field(default=None, ge=0)
     title: str | None = None
     default: bool = False
     forced: bool = False

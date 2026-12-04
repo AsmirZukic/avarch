@@ -61,7 +61,7 @@ from avarch.models.plan import (
     VideoPlan,
 )
 from avarch.models.probe import NormalizedProbe, SubtitleStream, VideoStream
-from avarch.models.promotion import PromotionMode, PromotionPolicy
+from avarch.models.promotion import PromotionPolicy
 from avarch.models.validation import (
     DecodeSamplePolicy,
     ExpectedSubtitlePolicy,
@@ -172,10 +172,25 @@ class PlanningStore(Protocol):
 SUPPORTED_AV1AN_VERSION_FAMILY = "0.5.x"
 ACCEPTED_CONTAINER_NAMES = {
     "mkv": ["matroska,webm"],
+    "mp4": ["mov,mp4,m4a,3gp,3g2,mj2"],
 }
 EXPECTED_AUDIO_CODEC_NAMES = {
     "libopus": "opus",
+    "aac": "aac",
 }
+AUTO_AUDIO_CODECS = {
+    "mkv": "libopus",
+    "mp4": "aac",
+}
+STEREO_AUDIO_BITRATE_KBPS = {
+    "libopus": 160,
+    "aac": 192,
+}
+MULTICHANNEL_AUDIO_BITRATE_KBPS = {
+    "libopus": 256,
+    "aac": 320,
+}
+AUTO_AUDIO_BITRATE_CEILING_KBPS = 512
 HDR_TRANSFER_VALUES = frozenset({"smpte2084", "arib-std-b67"})
 
 SVT_AV1_SDR_COLOR_ARGUMENTS = (
@@ -336,7 +351,6 @@ def build_execution_identity(
             audio_render_contract_version=AUDIO_RENDER_CONTRACT_VERSION,
             ffmpeg_mux_contract_version=FFMPEG_MUX_CONTRACT_VERSION,
             video_container="mkv",
-            final_container="mkv",
             identity_hash="",
         )
     else:
@@ -567,12 +581,65 @@ def select_audio(
         source_codec=stream.codec,
         source_language=stream.language,
         source_channels=stream.channels,
+        source_bit_rate=stream.bit_rate,
         source_title=stream.title,
         source_commentary=stream.commentary,
         target_codec=profile.audio.codec,
         target_bitrate=profile.audio.bitrate,
         target_channels=profile.audio.channels,
     )
+
+
+def resolve_audio_output_container(
+    profile: EncodingProfile,
+    probe: NormalizedProbe,
+) -> Literal["mkv", "mp4"]:
+    if profile.container == "mkv":
+        return "mkv"
+    if profile.container == "mp4":
+        return "mp4"
+    source_container = (probe.container or "").lower()
+    if "matroska" in source_container or "webm" in source_container:
+        return "mkv"
+    if "mp4" in source_container or "mov" in source_container:
+        return "mp4"
+    return "mkv"
+
+
+def resolve_audio_targets(
+    profile: EncodingProfile,
+    audio: AudioPlan,
+    container: Literal["mkv", "mp4"],
+) -> AudioPlan:
+    """Resolve ``codec = "auto"`` and ``bitrate = "auto"`` for one plan.
+
+    Auto bitrate keeps the source bitrate when FFmpeg reports one, capped at a
+    sane ceiling, and otherwise falls back to a channel-aware default so
+    normalization does not silently reduce audio quality.
+    """
+
+    if profile.audio.copies_source:
+        return audio.model_copy(update={"target_codec": "copy", "target_bitrate": None})
+
+    codec = (
+        AUTO_AUDIO_CODECS[container]
+        if profile.audio.derives_codec
+        else profile.audio.codec
+    )
+    bitrate = profile.audio.bitrate
+    if profile.audio.derives_bitrate:
+        channels = audio.target_channels or audio.source_channels or 2
+        tables = (
+            MULTICHANNEL_AUDIO_BITRATE_KBPS if channels > 2 else STEREO_AUDIO_BITRATE_KBPS
+        )
+        default_kbps = tables.get(codec, 192)
+        if audio.source_bit_rate is not None:
+            source_kbps = round(audio.source_bit_rate / 1000)
+            kbps = min(max(source_kbps, default_kbps), AUTO_AUDIO_BITRATE_CEILING_KBPS)
+        else:
+            kbps = default_kbps
+        bitrate = f"{kbps}k"
+    return audio.model_copy(update={"target_codec": codec, "target_bitrate": bitrate})
 
 
 def select_audio_for_copy(
@@ -612,12 +679,15 @@ def build_validation_policy(
     audio: AudioPlan | None,
     subtitles: SubtitlePlan,
     source_size_bytes: int,
+    output_container: str,
 ) -> ValidationPolicy:
     if probe.duration_seconds is None or probe.duration_seconds <= 0:
         raise PlanningError("Source duration is missing or invalid.")
-    accepted_containers = ACCEPTED_CONTAINER_NAMES.get(profile.container)
+    accepted_containers = ACCEPTED_CONTAINER_NAMES.get(output_container)
     if accepted_containers is None:
-        raise PlanningError(f"Unsupported output container for validation: {profile.container}")
+        raise PlanningError(
+            f"Unsupported output container for validation: {output_container}"
+        )
 
     if profile.backend == "audio":
         source_video = _primary_video(probe.video_streams) if probe.video_streams else None
@@ -754,6 +824,11 @@ def build_plan(
     )
     execution_identity = build_execution_identity(profile.backend)
     promotion_policy = _build_promotion_policy(profile)
+    audio_container: Literal["mkv", "mp4"] = (
+        resolve_audio_output_container(profile, context.normalized_probe)
+        if profile.backend == "audio"
+        else "mkv"
+    )
     input_path = _absolute_stored_media_path(
         context.media_file.path,
         relative_path_root=context.relative_path_root,
@@ -773,6 +848,7 @@ def build_plan(
         work_key=work_key,
         input_path=input_path,
         backend=profile.backend,
+        container=audio_container,
     )
     subtitles = select_subtitles(context.normalized_probe, profile)
     if profile.backend == "audio":
@@ -781,6 +857,7 @@ def build_plan(
                 context=context,
                 profile=profile,
                 paths=paths,
+                container=audio_container,
                 profile_hash=profile_hash,
                 execution_identity=execution_identity,
                 promotion_policy=promotion_policy,
@@ -943,6 +1020,7 @@ def build_plan(
             audio=audio,
             subtitles=subtitles,
             source_size_bytes=context.media_file.size_bytes,
+            output_container="mkv",
         ),
         promotion=promotion_policy,
         artifacts=paths.artifacts,
@@ -959,11 +1037,7 @@ def _required_artifact_path(value: Path | None, label: str) -> Path:
 def _build_promotion_policy(profile: EncodingProfile) -> PromotionPolicy:
     if profile.backend == "audio":
         return finalize_promotion_policy(
-            PromotionPolicy(
-                policy_hash="",
-                allowed_modes=(PromotionMode.KEEP_ORIGINAL.value,),
-                keep_original_name_suffix=".avarch-audio",
-            )
+            PromotionPolicy(policy_hash="", keep_original_name_suffix=".avarch-audio")
         )
     return finalize_promotion_policy(PromotionPolicy(policy_hash=""))
 
@@ -973,6 +1047,7 @@ def _build_audio_plan(
     context: PlanningContext,
     profile: EncodingProfile,
     paths: DerivedPlanPaths,
+    container: Literal["mkv", "mp4"],
     profile_hash: str,
     execution_identity: ExecutionIdentity,
     promotion_policy: PromotionPolicy,
@@ -988,6 +1063,11 @@ def _build_audio_plan(
     probe = context.normalized_probe
     source_video = _primary_video(probe.video_streams) if probe.video_streams else None
     audio_settings = profile.audio
+    audio = resolve_audio_targets(profile, audio, container)
+    if container == "mp4":
+        # MP4 only carries a narrow subtitle subset; copying source subtitles there
+        # fails the render instead of producing a readable file.
+        subtitles = SubtitlePlan(streams=[])
     action: Literal["normalize", "transcode", "copy"]
     if audio_settings.copies_source:
         action = "copy"
@@ -1007,14 +1087,15 @@ def _build_audio_plan(
         input_path=input_path,
         output_path=paths.output_path,
         working_directory=paths.work_dir,
+        container=container,
         video_stream_index=source_video.index if source_video is not None else None,
         audio_stream_index=audio.source_stream_index,
         subtitle_stream_indexes=[stream.source_stream_index for stream in subtitles.streams],
         audio_action=action,
         normalize_mode=audio_settings.loudness.mode,
-        audio_codec=audio_settings.codec if action != "copy" else None,
-        audio_bitrate=audio_settings.bitrate if action != "copy" else None,
-        audio_channels=audio_settings.channels if action != "copy" else None,
+        audio_codec=audio.target_codec if action != "copy" else None,
+        audio_bitrate=audio.target_bitrate if action != "copy" else None,
+        audio_channels=audio.target_channels if action != "copy" else None,
         loudness=loudness,
     )
     plan = TranscodePlan(
@@ -1051,6 +1132,7 @@ def _build_audio_plan(
             audio=audio,
             subtitles=subtitles,
             source_size_bytes=context.media_file.size_bytes,
+            output_container=container,
         ),
         promotion=promotion_policy,
         artifacts=paths.artifacts,
@@ -1131,12 +1213,13 @@ def build_plan_paths(
     work_key: str,
     input_path: Path,
     backend: str = "av1an",
+    container: str = "mkv",
 ) -> DerivedPlanPaths:
     artifact_dir = data_dir / "plans" / work_key
     work_dir = data_dir / "work" / work_key
     stem = input_path.stem
     output_path = work_dir / (
-        f"{stem}.avarch-audio.mkv" if backend == "audio" else f"{stem}.av1.mkv"
+        f"{stem}.avarch-audio.{container}" if backend == "audio" else f"{stem}.av1.mkv"
     )
     video_output_path = work_dir / "video-only.mkv"
     av1an_temp_dir = work_dir / "av1an"
