@@ -162,6 +162,7 @@ def test_preflight_requires_the_loudnorm_filter(
     plan = plan.model_copy(
         update={"source_fs_fingerprint": create_file_snapshot(plan.input_path).fs_fingerprint}
     )
+
     def codec_names(*args: object) -> set[str]:
         del args
         return {"aac", "eac3", "libopus"}
@@ -174,9 +175,13 @@ def test_preflight_requires_the_loudnorm_filter(
         del args, kwargs
         return "ok"
 
+    def which(executable: str) -> str:
+        return f"/usr/bin/{executable}"
+
     monkeypatch.setattr(execution_module, "_ffmpeg_codec_names", codec_names)
     monkeypatch.setattr(execution_module, "_ffmpeg_filter_names", filter_names)
     monkeypatch.setattr(execution_module, "_tool_version_output", tool_output)
+    monkeypatch.setattr(execution_module.shutil, "which", which)
 
     with pytest.raises(ToolUnavailableError, match="loudnorm"):
         execution_module.preflight_execution(plan)
